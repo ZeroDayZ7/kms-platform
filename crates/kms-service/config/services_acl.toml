@@ -35,6 +35,7 @@ allowed_access = [
     { target_service = "hmac-gateway-messaging", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
     { target_service = "hmac-gateway-notification", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
     { target_service = "hmac-gateway-officer-bff", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
+    { target_service = "hmac-gateway-websocket", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
 
     # RabbitMQ dla Gateway
     { target_service = "hmac-gateway-rabbitmq", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
@@ -96,15 +97,19 @@ allowed_access = [
 service_id = "citizen-docs-service"
 secret = "super-long-random-secret-for-docs-service-hmac-64-bytes"
 allowed_access = [
+    # 1) Uprawnienie domenowe usługi do generowania DEK dla Envelope Encryption
+    { target_service = "citizen-docs-service", algorithm = "AES256GCM", access_level = "GenerateDataKey", preload = false },
+
+    # 2) Konkretny zasób klucza AES dla dokumentów obywatela
     { target_service = "docs-id-cards", algorithm = "AES256GCM", access_level = "SecretKey", preload = false },
     { target_service = "docs-driver-license", algorithm = "AES256GCM", access_level = "SecretKey", preload = false },
     { target_service = "docs-passport", algorithm = "AES256GCM", access_level = "SecretKey", preload = false },
 
+    # 3) Klucze HMAC dla integracji z gateway/BFF i indeksami
     { target_service = "hmac-gateway-docs", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
     { target_service = "hmac-bff-docs", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
-
-    # DODANY KLUCZ PESEL INDEX:
-    { target_service = "hmac-docs-pesel-index", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
+    { target_service = "hmac-docs-pesel-index", algorithm = "HmacSha256", access_level = "SecretKey", preload = false },
+    { target_service = "hmac-documents-number-index", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
 ]
 
 [acl.services.messaging-service]
@@ -119,4 +124,11 @@ service_id = "notification-service"
 secret = "super-long-random-secret-for-notification-service-hmac-64-bytes"
 allowed_access = [
     { target_service = "hmac-gateway-notification", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
+]
+
+[acl.services.websocket-service]
+service_id = "websocket-service"
+secret = "super-long-random-secret-for-websocket-service-hmac-64-bytes"
+allowed_access = [
+    { target_service = "hmac-gateway-websocket", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
 ]
