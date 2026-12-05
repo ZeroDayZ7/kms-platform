@@ -17,12 +17,12 @@ pem = "3.0"
 pkcs8 = { version = "0.10", features = ["pem", "std"] }
 rand = "0.8"
 reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
+rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
 tower = "0.5"
 tower_governor = "0.8.0"
 tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
-webpki = { package = "rustls-webpki", version = "0.103.16", default-features = false, features = ["std", "aws-lc-rs"] }
+webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 # Shared dependencies inherited from the workspace
