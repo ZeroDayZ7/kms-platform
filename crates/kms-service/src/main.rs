@@ -38,7 +38,7 @@ enum Command {
     Rewrap {
         #[arg(long)]
         target_version: i32,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 25)]
         batch_size: usize,
     },
 }
@@ -350,9 +350,15 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             let result = rewrap_keys(
                 state.key_repo.clone(),
                 state.crypto_service.clone(),
+                state.audit_service.clone(),
+                Arc::new(settings.acl.compile()),
                 RewrapKeysInput {
                     target_master_version: target_version,
                     batch_size,
+                    // The local command uses a distinct system principal. It must be
+                    // explicitly granted RewrapKeys in services_acl.toml.
+                    caller_service: ServiceId("kms-service".into()),
+                    operation_id: uuid::Uuid::now_v7(),
                 },
             )
             .await

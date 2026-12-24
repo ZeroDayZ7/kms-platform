@@ -66,6 +66,10 @@ pub enum ControlAction {
     AuditRead,
     #[serde(alias = "BootstrapImport")]
     BootstrapImport,
+    RewrapKeys,
+    CaInitialize,
+    CaLoad,
+    MasterKeyActivate,
     #[serde(alias = "CA_SIGN_INTERMEDIATE")]
     CaSignIntermediate,
 }

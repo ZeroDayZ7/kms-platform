@@ -108,8 +108,13 @@ impl VhsmClient {
         let req = HsmRequest::Status;
         match self.send_request(&req).await? {
             HsmResponse::StatusInfo {
-                active_key_version, ..
-            } => Ok(active_key_version),
+                initialized: true,
+                active_key_version,
+                ..
+            } if active_key_version > 0 => Ok(active_key_version),
+            HsmResponse::StatusInfo { .. } => Err(AppError::crypto_error(
+                "vHSM keyring is sealed or has not been authorized for operations",
+            )),
             HsmResponse::Error { message, .. } => Err(AppError::crypto_error(format!(
                 "vHSM status error: {message}"
             ))),

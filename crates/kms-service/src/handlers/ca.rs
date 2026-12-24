@@ -4,7 +4,10 @@ use serde::Deserialize;
 use crate::application::use_cases::init_root_ca::{
     InitRootCaInput, execute as init_root_ca_execute,
 };
+use crate::config::acl::{ControlAction, authorize_control_action};
+use crate::domain::audit::models::{AuditAction, RequestContext};
 use crate::errors::AppError;
+use crate::server::extractors::authenticated_service::AuthenticatedService;
 use crate::server::state::AppState;
 
 #[derive(Deserialize)]
@@ -22,8 +25,34 @@ pub struct SignIntermediateRequest {
 
 pub async fn post_ca_load(
     State(state): State<AppState>,
+    AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<LoadCaRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
+    let context = RequestContext {
+        operation_id: uuid::Uuid::now_v7().to_string(),
+        nonce: None,
+        actor_id: caller.clone(),
+        ip: None,
+        user_agent: None,
+    };
+    if !authorize_control_action(
+        &state.settings.acl.compile(),
+        &caller,
+        &ControlAction::CaLoad,
+    ) {
+        if state
+            .audit_service
+            .record_access_denied(&context, AuditAction::CaLoad, "Administrative ACL denied")
+            .await
+            .is_err()
+        {
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            ));
+        }
+        return Err((axum::http::StatusCode::FORBIDDEN, "forbidden".into()));
+    }
     let socket = &state.settings.crypto.hsm_socket_path;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
@@ -64,6 +93,21 @@ pub async fn post_ca_load(
             )
         })?;
 
+    state
+        .audit_service
+        .record_success(
+            &context,
+            AuditAction::CaLoad,
+            Some(serde_json::json!({"ca_tag": payload.ca_tag})),
+        )
+        .await
+        .map_err(|_| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            )
+        })?;
+
     Ok(Json(serde_json::json!({"status": "loaded"})))
 }
 
@@ -80,6 +124,7 @@ pub struct CaInitRequest {
 
 pub async fn post_ca_init(
     State(state): State<AppState>,
+    AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<CaInitRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
     use base64::Engine as _;
@@ -110,6 +155,8 @@ pub async fn post_ca_init(
     let status = "INITIALIZING".to_string();
 
     let input = InitRootCaInput {
+        caller_service: caller,
+        operation_id: uuid::Uuid::now_v7(),
         ca_tag: payload.ca_tag.clone(),
         algorithm,
         public_key,
@@ -137,36 +184,34 @@ pub async fn post_ca_init(
 
 pub async fn post_sign_intermediate(
     State(state): State<AppState>,
+    AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<SignIntermediateRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let socket = &state.settings.crypto.hsm_socket_path;
-
-    let req = kms_core::hsm::protocol::HsmRequest::SignIntermediateCa {
-        ca_tag: payload.ca_tag.clone(),
-        csr_pem: payload.csr_pem.clone(),
-        validity_days: payload.validity_days,
-    };
-
-    let resp = crate::hsm::client::send_hsm_request(socket, &req, None)
+    let use_case =
+        crate::application::use_cases::sign_intermediate_ca::SignIntermediateCaUseCase::new(
+            state.audit_service.clone(),
+        );
+    match use_case
+        .execute(
+            &state,
+            crate::application::use_cases::sign_intermediate_ca::SignIntermediateCaInput {
+                caller_service: caller,
+                ca_tag: payload.ca_tag,
+                csr_pem: payload.csr_pem,
+                validity_days: payload.validity_days,
+            },
+        )
         .await
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("hsm client error: {}", e),
-            )
-        })?;
-
-    match resp {
-        kms_core::hsm::protocol::HsmResponse::SignedIntermediate { certificate_pem } => Ok(Json(
-            serde_json::json!({"status": "ok", "certificate_pem": certificate_pem}),
+    {
+        Ok(output) => Ok(Json(
+            serde_json::json!({"status": "ok", "certificate_pem": output.certificate_pem}),
         )),
-        kms_core::hsm::protocol::HsmResponse::Error { code, message } => Err((
+        Err(AppError::Forbidden | AppError::Unauthorized) => {
+            Err((axum::http::StatusCode::FORBIDDEN, "forbidden".into()))
+        }
+        Err(_) => Err((
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("hsm error {}: {}", code, message),
-        )),
-        other => Err((
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            format!("unexpected hsm response: {:?}", other),
+            "operation failed".into(),
         )),
     }
 }

@@ -776,12 +776,16 @@ impl RewrapQueries {
         pool: &PgPool,
         target_master_version: i32,
         owner: Uuid,
+        caller_service: &str,
+        operation_id: Uuid,
         lease_seconds: i64,
     ) -> Result<RewrapJobClaim, sqlx::Error> {
         sqlx::query(
-            "INSERT INTO key_rewrap_jobs (target_master_version) VALUES ($1) ON CONFLICT (target_master_version) DO NOTHING",
+            "INSERT INTO key_rewrap_jobs (target_master_version, caller_service, operation_id) VALUES ($1, $2, $3) ON CONFLICT (target_master_version) DO NOTHING",
         )
         .bind(target_master_version)
+        .bind(caller_service)
+        .bind(operation_id)
         .execute(pool)
         .await?;
 

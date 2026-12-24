@@ -84,33 +84,6 @@ where
             return Err(AppError::Unauthorized);
         }
 
-        if let Some(cached) = self.key_cache.with_key(
-            &input.target_service,
-            input.algorithm,
-            |cached_version, cached_bytes| (cached_version, cached_bytes.to_vec()),
-        ) {
-            self.audit_service
-                .record_success(
-                    ctx,
-                    AuditAction::GetPrivateKey,
-                    Some(json!({
-                        "cache_hit": true,
-                        "target_service": input.target_service.0,
-                        "algorithm": input.algorithm
-                    })),
-                )
-                .await?;
-
-            let (cached_version, cached_bytes) = cached;
-            return Ok(GetPrivateKeyOutput {
-                service_id: input.target_service.clone(),
-                algorithm: input.algorithm,
-                version: cached_version,
-                private_key_bytes: cached_bytes,
-            });
-        }
-
-        // 2. Pobranie klucza z DB (TYLKO Active)
         let active_key = match self
             .key_repo
             .get_active_key(&input.target_service, input.algorithm)
@@ -125,10 +98,39 @@ where
                         "Key does not exist",
                     )
                     .await?;
-
                 return Err(AppError::NotFound("Key not found".into()));
             }
         };
+        // vHSM readiness is checked even on a local cache hit. A sealed or
+        // unaudited keyring must never be bypassed by plaintext cached keys.
+        let current_master_key_version = self.crypto_service.current_master_key_version().await?;
+
+        if let Some(cached_bytes) = self.key_cache.with_key(
+            &input.target_service,
+            input.algorithm,
+            active_key.version,
+            current_master_key_version,
+            |_, cached_bytes| cached_bytes.to_vec(),
+        ) {
+            self.audit_service
+                .record_success(
+                    ctx,
+                    AuditAction::GetPrivateKey,
+                    Some(json!({
+                        "cache_hit": true,
+                        "target_service": input.target_service.0,
+                        "algorithm": input.algorithm
+                    })),
+                )
+                .await?;
+
+            return Ok(GetPrivateKeyOutput {
+                service_id: input.target_service.clone(),
+                algorithm: input.algorithm,
+                version: active_key.version,
+                private_key_bytes: cached_bytes,
+            });
+        }
 
         // 3. Odszyfrowanie klucza prywatnego Master Keyem
         let decrypted_private_key = self
@@ -144,6 +146,7 @@ where
                 &input.target_service,
                 input.algorithm,
                 active_key.version,
+                active_key.encrypted_private_key.master_key_version,
                 decrypted_private_key.clone(),
             );
         }

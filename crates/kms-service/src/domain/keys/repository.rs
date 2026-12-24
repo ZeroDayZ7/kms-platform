@@ -113,6 +113,8 @@ pub trait RewrapRepository: Send + Sync {
         &self,
         target_master_version: i32,
         owner: Uuid,
+        caller_service: &ServiceId,
+        operation_id: Uuid,
     ) -> impl std::future::Future<Output = AppResult<RewrapJobClaim>> + Send;
 
     fn renew_rewrap_lease(

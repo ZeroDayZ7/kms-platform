@@ -3,6 +3,11 @@ use serde_json::json;
 // removed unused import
 
 use crate::{
+    config::acl::{ControlAction, authorize_control_action},
+    domain::{
+        audit::models::{AuditAction, RequestContext},
+        keys::models::ServiceId,
+    },
     errors::{AppError, AppResult},
     server::state::AppState,
 };
@@ -12,6 +17,8 @@ use kms_db::repositories::{CredentialQueries, RootCaQueries};
 use uuid::Uuid;
 
 pub struct InitRootCaInput {
+    pub caller_service: ServiceId,
+    pub operation_id: Uuid,
     pub ca_tag: String,
     pub algorithm: String,
     pub public_key: Vec<u8>,
@@ -29,6 +36,29 @@ pub struct InitRootCaOutput {
 }
 
 pub async fn execute(state: &AppState, input: InitRootCaInput) -> AppResult<InitRootCaOutput> {
+    let context = RequestContext {
+        operation_id: input.operation_id.to_string(),
+        nonce: None,
+        actor_id: input.caller_service.clone(),
+        ip: None,
+        user_agent: None,
+    };
+    if !authorize_control_action(
+        &state.settings.acl.compile(),
+        &input.caller_service,
+        &ControlAction::CaInitialize,
+    ) {
+        state
+            .audit_service
+            .record_access_denied(
+                &context,
+                AuditAction::CaInitialize,
+                "Administrative ACL denied",
+            )
+            .await?;
+        return Err(AppError::Forbidden);
+    }
+
     // Open transaction
     let mut tx = state.db.begin().await.map_err(|err| {
         AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
@@ -105,7 +135,7 @@ pub async fn execute(state: &AppState, input: InitRootCaInput) -> AppResult<Init
     }
 
     // Insert ceremony record
-    let ceremony_id = Uuid::new_v4();
+    let ceremony_id = input.operation_id;
     let manifest = serde_json::to_vec(&json!({
         "operation": "ca_init",
         "ca_tag": input.ca_tag,
@@ -154,7 +184,7 @@ pub async fn execute(state: &AppState, input: InitRootCaInput) -> AppResult<Init
 
         let audit_hash = kms_core::audit::compute_audit_hash(&kms_core::audit::AuditHashInput {
             id: &audit_id.to_string(),
-            caller_service: "kms-ceremony-cli",
+            caller_service: &input.caller_service.0,
             target_service: "kms-service",
             action: "ca_init",
             algorithm: &algorithm_name,
@@ -171,7 +201,7 @@ pub async fn execute(state: &AppState, input: InitRootCaInput) -> AppResult<Init
 
         let audit_row = kms_db::repositories::AuditInsert {
             id: audit_id,
-            caller_service: "kms-ceremony-cli".to_string(),
+            caller_service: input.caller_service.0.clone(),
             target_service: "kms-service".to_string(),
             action: "ca_init".to_string(),
             algorithm: algorithm_name.clone(),

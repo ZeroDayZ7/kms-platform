@@ -8,6 +8,7 @@ use kms_db::{
 };
 use uuid::Uuid;
 
+use crate::infrastructure::redis::client::RedisManager;
 use crate::{
     domain::{
         crypto::{EncryptedPrivateKey, KeyAlgorithm},
@@ -18,15 +19,34 @@ use crate::{
     },
     errors::{AppError, AppResult},
 };
+use std::sync::Arc;
 
 pub struct PgKeyRepository {
     pool: PgPool,
+    redis: Option<Arc<RedisManager>>,
 }
 
 impl PgKeyRepository {
     //#region new
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, redis: None }
+    }
+
+    pub fn with_redis(pool: PgPool, redis: Option<Arc<RedisManager>>) -> Self {
+        Self { pool, redis }
+    }
+
+    async fn publish_key_cache_invalidation(&self) {
+        if let Some(redis) = &self.redis
+            && let Err(error) = redis.publish_key_cache_invalidation("all").await
+        {
+            // Redis Pub/Sub is only a latency optimization. Consumers validate every
+            // cached version against PostgreSQL and periodically reconcile after reconnect.
+            tracing::warn!(
+                ?error,
+                "Key-cache invalidation publish failed; DB freshness checks remain authoritative"
+            );
+        }
     }
 }
 
@@ -53,6 +73,8 @@ impl KeyRepository for PgKeyRepository {
         .map_err(|err| {
             AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
         })?;
+
+        self.publish_key_cache_invalidation().await;
 
         Ok(())
     }
@@ -139,6 +161,7 @@ impl KeyRepository for PgKeyRepository {
                     err,
                 )
             })?;
+        self.publish_key_cache_invalidation().await;
         Ok(())
     }
 
@@ -167,6 +190,8 @@ impl KeyRepository for PgKeyRepository {
                 )
             })?;
 
+        self.publish_key_cache_invalidation().await;
+
         Ok(())
     }
 
@@ -176,14 +201,18 @@ impl KeyRepository for PgKeyRepository {
         deprecated_until: DateTime<Utc>,
     ) -> AppResult<bool> {
         let _ = deprecated_until;
-        KeyQueries::compare_and_set_active_to_deprecated(&self.pool, *key_id)
+        let updated = KeyQueries::compare_and_set_active_to_deprecated(&self.pool, *key_id)
             .await
             .map_err(|err| {
                 AppError::database_error_with_source(
                     format!("Database operation failed: {err}"),
                     err,
                 )
-            })
+            })?;
+        if updated {
+            self.publish_key_cache_invalidation().await;
+        }
+        Ok(updated)
     }
 
     async fn rotate_active_key(
@@ -199,7 +228,7 @@ impl KeyRepository for PgKeyRepository {
             "Compromised"
         };
 
-        KeyQueries::rotate_active_key(
+        let rotated = KeyQueries::rotate_active_key(
             &self.pool,
             &service_id.0,
             &format!("{:?}", algorithm),
@@ -214,7 +243,11 @@ impl KeyRepository for PgKeyRepository {
         .await
         .map_err(|err| {
             AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })
+        })?;
+        if rotated {
+            self.publish_key_cache_invalidation().await;
+        }
+        Ok(rotated)
     }
 
     async fn get_deprecated_keys_expired(
@@ -284,10 +317,19 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
         &self,
         target_master_version: i32,
         owner: Uuid,
+        caller_service: &ServiceId,
+        operation_id: Uuid,
     ) -> AppResult<crate::domain::keys::repository::RewrapJobClaim> {
-        match RewrapQueries::claim_job(&self.pool, target_master_version, owner, 60)
-            .await
-            .map_err(database_error)?
+        match RewrapQueries::claim_job(
+            &self.pool,
+            target_master_version,
+            owner,
+            &caller_service.0,
+            operation_id,
+            60,
+        )
+        .await
+        .map_err(database_error)?
         {
             DbRewrapJobClaim::Acquired {
                 last_key_id,
@@ -347,7 +389,7 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
                 master_key_version: update.encrypted.master_key_version,
             });
         }
-        RewrapQueries::commit_batch(
+        let updated = RewrapQueries::commit_batch(
             &self.pool,
             target_master_version,
             owner,
@@ -356,7 +398,11 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
             db_updates,
         )
         .await
-        .map_err(database_error)
+        .map_err(database_error)?;
+        if updated > 0 {
+            self.publish_key_cache_invalidation().await;
+        }
+        Ok(updated)
     }
 
     async fn finish_or_restart_rewrap(

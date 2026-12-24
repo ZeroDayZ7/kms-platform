@@ -47,12 +47,14 @@ pub struct KeyCacheKey {
 #[derive(ZeroizeOnDrop)]
 pub struct CachedKeyValue {
     pub version: u32,
+    pub master_key_version: i32,
     pub bytes: crate::domain::crypto::SecretBytes,
 }
 impl CachedKeyValue {
-    pub fn new(version: u32, bytes: Vec<u8>) -> Self {
+    pub fn new(version: u32, master_key_version: i32, bytes: Vec<u8>) -> Self {
         Self {
             version,
+            master_key_version,
             bytes: crate::domain::crypto::SecretBytes::new(bytes),
         }
     }
@@ -75,6 +77,8 @@ impl KeyCache {
         &self,
         target_service: &ServiceId,
         algorithm: KeyAlgorithm,
+        expected_version: u32,
+        expected_master_key_version: i32,
         f: impl FnOnce(u32, &[u8]) -> R,
     ) -> Option<R> {
         let key = KeyCacheKey {
@@ -84,6 +88,11 @@ impl KeyCache {
 
         let guard = self.entries.read().ok()?;
         let value = guard.get(&key)?;
+        if value.version != expected_version
+            || value.master_key_version != expected_master_key_version
+        {
+            return None;
+        }
         let version = value.version;
         let result = f(version, value.bytes.as_bytes());
         Some(result)
@@ -95,6 +104,7 @@ impl KeyCache {
         target_service: &ServiceId,
         algorithm: KeyAlgorithm,
         version: u32,
+        master_key_version: i32,
         value: Vec<u8>,
     ) {
         let key = KeyCacheKey {
@@ -103,7 +113,10 @@ impl KeyCache {
         };
 
         if let Ok(mut guard) = self.entries.write() {
-            guard.insert(key, CachedKeyValue::new(version, value));
+            guard.insert(
+                key,
+                CachedKeyValue::new(version, master_key_version, value),
+            );
         }
     }
 
@@ -115,6 +128,27 @@ impl KeyCache {
         };
 
         if let Ok(mut guard) = self.entries.write()
+            && let Some(mut value) = guard.remove(&key)
+        {
+            value.bytes.zeroize();
+        }
+    }
+
+    pub fn remove_if_version_differs(
+        &self,
+        target_service: &ServiceId,
+        algorithm: KeyAlgorithm,
+        observed_version: u32,
+        authoritative_version: Option<u32>,
+    ) {
+        let key = KeyCacheKey {
+            target_service: target_service.0.clone(),
+            algorithm,
+        };
+        if let Ok(mut guard) = self.entries.write()
+            && let Some(cached) = guard.get(&key)
+            && cached.version == observed_version
+            && Some(cached.version) != authoritative_version
             && let Some(mut value) = guard.remove(&key)
         {
             value.bytes.zeroize();
@@ -153,6 +187,22 @@ impl KeyCache {
         }
         Vec::new()
     }
+
+    pub fn key_versions_snapshot(&self) -> Vec<(KeyCacheKey, u32)> {
+        self.entries
+            .read()
+            .map(|guard| {
+                guard
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.version))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn invalidate_all(&self) {
+        self.clear();
+    }
 }
 
 pub struct UseCases {
@@ -176,6 +226,7 @@ pub struct AppState {
     pub db: PgPool,
     pub redis_manager: Option<Arc<RedisManager>>,
     pub key_repo: Arc<PgKeyRepository>,
+    pub audit_service: Arc<AuditService<PgAuditRepository>>,
     pub crypto_service: Arc<VhsmCryptoService>,
     pub key_cache: Arc<KeyCache>,
     pub iam_policy: Arc<IamCredentialPolicy>,
@@ -206,10 +257,20 @@ impl AppState {
             None => Arc::new(InMemoryNonceStore::new()),
         };
 
-        let key_repo = Arc::new(PgKeyRepository::new(pg_pool.clone()));
+        let key_repo = Arc::new(PgKeyRepository::with_redis(
+            pg_pool.clone(),
+            redis_manager.clone(),
+        ));
         let audit_repo = Arc::new(PgAuditRepository::new(pg_pool.clone()));
         let audit_service = Arc::new(AuditService::new(audit_repo.clone()));
         let key_cache = Arc::new(KeyCache::new());
+        if let Some(redis) = redis_manager.as_ref() {
+            start_key_cache_invalidation_listener(
+                redis.clone(),
+                key_cache.clone(),
+                shutdown_token.clone(),
+            );
+        }
         let compiled_acl = Arc::new(settings.acl.compile());
 
         let vhsm_client = Arc::new(VhsmClient::new(
@@ -269,6 +330,7 @@ impl AppState {
         let _ = crate::workers::cache_cleanup::run_cache_cleanup(
             key_cache.clone(),
             key_repo.clone(),
+            pg_pool.clone(),
             settings.crypto.cache_cleanup_duration(),
             shutdown_token.clone(),
         )
@@ -366,6 +428,7 @@ impl AppState {
             db: pg_pool,
             redis_manager,
             key_repo,
+            audit_service,
             crypto_service,
             key_cache,
             iam_policy,
@@ -390,4 +453,91 @@ impl AppState {
 
         self.db.close().await;
     }
+}
+
+fn start_key_cache_invalidation_listener(
+    redis: Arc<RedisManager>,
+    key_cache: Arc<KeyCache>,
+    shutdown: CancellationToken,
+) {
+    tokio::spawn(async move {
+        use fred::interfaces::{ClientLike, EventInterface, PubsubInterface};
+        use std::time::Duration;
+
+        loop {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let subscriber = match redis.new_key_cache_subscriber() {
+                Ok(subscriber) => subscriber,
+                Err(error) => {
+                    tracing::warn!(
+                        ?error,
+                        "Could not create Redis invalidation subscriber; retrying"
+                    );
+                    tokio::select! {
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            };
+            subscriber.connect();
+            let connected =
+                tokio::time::timeout(Duration::from_secs(5), subscriber.wait_for_connect()).await;
+            if !matches!(connected, Ok(Ok(_))) {
+                tracing::warn!(
+                    ?connected,
+                    "Redis invalidation subscriber unavailable; retrying"
+                );
+                let _ = subscriber.quit().await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            }
+            if let Err(error) = subscriber
+                .subscribe(crate::infrastructure::redis::client::KEY_CACHE_INVALIDATION_CHANNEL)
+                .await
+            {
+                tracing::warn!(?error, "Redis invalidation subscription failed; retrying");
+                let _ = subscriber.quit().await;
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                }
+            }
+
+            // fred tracks subscriptions and restores them on reconnection.
+            let _subscription_manager = subscriber.manage_subscriptions();
+            let mut messages = subscriber.message_rx();
+            let mut disconnected = false;
+            loop {
+                tokio::select! {
+                    _ = shutdown.cancelled() => break,
+                    received = messages.recv() => match received {
+                        Ok(_event) => key_cache.invalidate_all(),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            tracing::warn!("Redis invalidation consumer lagged; clearing local cache");
+                            key_cache.clear();
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            tracing::warn!("Redis invalidation message stream closed; clearing cache and reconnecting");
+                            key_cache.clear();
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Err(error) = subscriber.quit().await {
+                tracing::warn!(?error, "Redis invalidation subscriber shutdown failed");
+            }
+            if shutdown.is_cancelled() {
+                break;
+            }
+            if disconnected {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    });
 }

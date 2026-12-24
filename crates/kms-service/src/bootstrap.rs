@@ -184,7 +184,13 @@ where
                     .decrypt_private_key(&active_key.encrypted_private_key)
                     .await?;
 
-                key_cache.insert(&target_service, algorithm, active_key.version, private_key);
+                key_cache.insert(
+                    &target_service,
+                    algorithm,
+                    active_key.version,
+                    active_key.encrypted_private_key.master_key_version,
+                    private_key,
+                );
                 info!(
                     service = %target_service.0,
                     alg = ?algorithm,

@@ -17,6 +17,7 @@ pub enum AuditAction {
     DecryptData,
     RotateKey,
     RewrapKeys,
+    AdminOperationDenied,
     SignData,
     IssueAgentCredential,
     ImportBootstrapCredential,
@@ -34,6 +35,8 @@ pub enum AuditAction {
     MasterKeyOperationFailed,
     AuditVerification,
     CaSignIntermediate,
+    CaInitialize,
+    CaLoad,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

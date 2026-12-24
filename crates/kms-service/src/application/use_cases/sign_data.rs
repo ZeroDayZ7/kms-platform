@@ -105,41 +105,55 @@ where
             return Err(AppError::Unauthorized);
         }
 
-        let mut private_key_bytes = if let Some(cached) =
-            self.key_cache
-                .with_key(&input.target_service, input.algorithm, |_, bytes| {
-                    bytes.to_vec()
-                }) {
+        // Resolve authoritative version and lifecycle status before considering any cache entry.
+        // If PostgreSQL is unavailable or a requested historical version is absent, fail closed.
+        let key = match input.key_version {
+            Some(version) => {
+                self.key_repo
+                    .get_key_by_version(&input.target_service, input.algorithm, version)
+                    .await?
+            }
+            None => {
+                self.key_repo
+                    .get_active_key(&input.target_service, input.algorithm)
+                    .await?
+            }
+        };
+        let key = match key {
+            Some(key) => key,
+            None => {
+                self.audit_service
+                    .record_validation_failure(ctx, AuditAction::SignData, "Signing key not found")
+                    .await?;
+                return Err(AppError::NotFound("Signing key not found".into()));
+            }
+        };
+        let key_is_usable = match key.status {
+            crate::domain::keys::models::KeyStatus::Active => true,
+            crate::domain::keys::models::KeyStatus::Deprecated { valid_until } => {
+                valid_until > chrono::Utc::now()
+            }
+            crate::domain::keys::models::KeyStatus::Revoked
+            | crate::domain::keys::models::KeyStatus::Expired
+            | crate::domain::keys::models::KeyStatus::Compromised => false,
+        };
+        if !key_is_usable {
+            self.audit_service
+                .record_access_denied(ctx, AuditAction::SignData, "Signing key is not usable")
+                .await?;
+            return Err(AppError::Unauthorized);
+        }
+        let current_master_key_version = self.crypto_service.current_master_key_version().await?;
+
+        let mut private_key_bytes = if let Some(cached) = self.key_cache.with_key(
+            &input.target_service,
+            input.algorithm,
+            key.version,
+            current_master_key_version,
+            |_, bytes| bytes.to_vec(),
+        ) {
             cached
         } else {
-            let key = match input.key_version {
-                Some(version) => {
-                    self.key_repo
-                        .get_key_by_version(&input.target_service, input.algorithm, version)
-                        .await?
-                }
-                None => {
-                    self.key_repo
-                        .get_active_key(&input.target_service, input.algorithm)
-                        .await?
-                }
-            };
-
-            let key = match key {
-                Some(key) => key,
-                None => {
-                    self.audit_service
-                        .record_validation_failure(
-                            ctx,
-                            AuditAction::SignData,
-                            "Signing key not found",
-                        )
-                        .await?;
-
-                    return Err(AppError::NotFound("Signing key not found".into()));
-                }
-            };
-
             let bytes = match self
                 .crypto_service
                 .decrypt_private_key(&key.encrypted_private_key)
@@ -150,19 +164,19 @@ where
                     self.audit_service
                         .record_failure(ctx, AuditAction::SignData, err.to_string())
                         .await?;
-
                     return Err(err);
                 }
             };
-
-            let preload_enabled = self
+            if self
                 .acl_policy
-                .should_preload_for(&input.target_service, input.algorithm);
-            if preload_enabled {
+                .should_preload_for(&input.target_service, input.algorithm)
+                && matches!(key.status, crate::domain::keys::models::KeyStatus::Active)
+            {
                 self.key_cache.insert(
                     &input.target_service,
                     input.algorithm,
                     key.version,
+                    key.encrypted_private_key.master_key_version,
                     bytes.clone(),
                 );
             }
@@ -192,15 +206,7 @@ where
         private_key_bytes.zeroize();
 
         let output_target_service = input.target_service.clone();
-        let output_version = match input.key_version {
-            Some(version) => version,
-            None => self
-                .key_repo
-                .get_active_key(&output_target_service, input.algorithm)
-                .await?
-                .map(|key| key.version)
-                .unwrap_or(0),
-        };
+        let output_version = key.version;
 
         self.audit_service
             .record_success(

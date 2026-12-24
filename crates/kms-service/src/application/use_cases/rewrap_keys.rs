@@ -1,4 +1,9 @@
+use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
+use crate::domain::audit::models::{AuditAction, RequestContext};
+use crate::domain::audit::repository::AuditRepository;
+use crate::domain::audit::service::AuditService;
 use crate::domain::crypto::KmsCryptoService;
+use crate::domain::keys::models::ServiceId;
 use crate::domain::keys::repository::{RewrapJobClaim, RewrapKeyUpdate, RewrapRepository};
 use crate::errors::{AppError, AppResult};
 use std::sync::Arc;
@@ -10,6 +15,8 @@ pub const MAX_REWRAP_BATCH_SIZE: usize = 25;
 pub struct RewrapKeysInput {
     pub target_master_version: i32,
     pub batch_size: usize,
+    pub caller_service: ServiceId,
+    pub operation_id: Uuid,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,22 +27,85 @@ pub struct RewrapKeysOutput {
     pub completed: bool,
 }
 
-pub async fn rewrap_keys<R>(
+pub async fn rewrap_keys<R, A>(
     key_repo: Arc<R>,
     crypto_service: Arc<dyn KmsCryptoService + Send + Sync>,
+    audit_service: Arc<AuditService<A>>,
+    acl_policy: Arc<CompiledAcl>,
     input: RewrapKeysInput,
 ) -> AppResult<RewrapKeysOutput>
 where
     R: RewrapRepository + Send + Sync,
+    A: AuditRepository,
 {
+    let context = RequestContext {
+        operation_id: input.operation_id.to_string(),
+        nonce: None,
+        actor_id: input.caller_service.clone(),
+        ip: None,
+        user_agent: None,
+    };
+    if !authorize_control_action(
+        &acl_policy,
+        &input.caller_service,
+        &ControlAction::RewrapKeys,
+    ) {
+        audit_service
+            .record_access_denied(
+                &context,
+                AuditAction::AdminOperationDenied,
+                "Administrative ACL denied",
+            )
+            .await?;
+        return Err(AppError::Unauthorized);
+    }
+
+    audit_service
+        .record_success(
+            &context,
+            AuditAction::RewrapKeys,
+            Some(serde_json::json!({
+                "phase": "started",
+                "target_master_version": input.target_master_version,
+                "batch_size": input.batch_size,
+            })),
+        )
+        .await?;
+
     if !(1..=MAX_REWRAP_BATCH_SIZE).contains(&input.batch_size) {
+        audit_service
+            .record_validation_failure(
+                &context,
+                AuditAction::RewrapKeys,
+                "Invalid rewrap batch size",
+            )
+            .await?;
         return Err(AppError::ValidationError(format!(
             "Rewrap batch size must be between 1 and {MAX_REWRAP_BATCH_SIZE}"
         )));
     }
 
-    let active_version = crypto_service.current_master_key_version().await?;
+    let active_version = match crypto_service.current_master_key_version().await {
+        Ok(version) => version,
+        Err(error) => {
+            audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    "Could not verify active master-key version".into(),
+                )
+                .await?;
+            return Err(error);
+        }
+    };
     if active_version != input.target_master_version {
+        audit_service
+            .record_validation_failure(
+                &context,
+                AuditAction::RewrapKeys,
+                "Target master key version is not active",
+            )
+            .await?;
         return Err(AppError::ValidationError(format!(
             "Target master key version {} does not match vHSM active version {}",
             input.target_master_version, active_version
@@ -43,23 +113,60 @@ where
     }
 
     let worker_id = Uuid::now_v7();
-    let claim = key_repo
-        .claim_rewrap_job(input.target_master_version, worker_id)
-        .await?;
+    let claim = match key_repo
+        .claim_rewrap_job(
+            input.target_master_version,
+            worker_id,
+            &input.caller_service,
+            input.operation_id,
+        )
+        .await
+    {
+        Ok(claim) => claim,
+        Err(error) => {
+            audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    "Could not acquire rewrap job lease".into(),
+                )
+                .await?;
+            return Err(error);
+        }
+    };
     let (mut cursor, mut total_rewrapped) = match claim {
         RewrapJobClaim::Acquired {
             last_key_id,
             processed_count,
         } => (last_key_id, processed_count),
         RewrapJobClaim::Completed { processed_count } => {
-            return Ok(RewrapKeysOutput {
+            let output = RewrapKeysOutput {
                 target_master_version: input.target_master_version,
                 rewrapped_this_run: 0,
                 total_rewrapped: processed_count,
                 completed: true,
-            });
+            };
+            audit_service
+                .record_success(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    Some(serde_json::json!({
+                        "phase": "already_completed",
+                        "target_master_version": input.target_master_version,
+                        "total_rewrapped": processed_count,
+                    })),
+                )
+                .await?;
+            return Ok(output);
         }
         RewrapJobClaim::Busy => {
+            audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    "Another authorized rewrap operation owns the lease".into(),
+                )
+                .await?;
             return Err(AppError::Conflict(
                 "A rewrap worker already owns this target version".into(),
             ));
@@ -160,18 +267,102 @@ where
             "Rewrap failed and its lease could not be released: {release_error}"
         )));
     }
-    result
+    match result {
+        Ok(output) => {
+            audit_service
+                .record_success(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    Some(serde_json::json!({
+                        "phase": "completed",
+                        "target_master_version": output.target_master_version,
+                        "rewrapped_this_run": output.rewrapped_this_run,
+                        "total_rewrapped": output.total_rewrapped,
+                        "completed": output.completed,
+                    })),
+                )
+                .await?;
+            Ok(output)
+        }
+        Err(error) => {
+            audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::RewrapKeys,
+                    "Rewrap operation failed".into(),
+                )
+                .await?;
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::audit::models::AuditLog;
+    use crate::domain::audit::repository::AuditRepository;
     use crate::domain::crypto::{GeneratedDataKey, KeyAlgorithm, RawKeyPair};
     use crate::domain::keys::models::{KeyPairEntity, KeyPurpose, KeyStatus, ServiceId};
     use crate::domain::keys::repository::{RewrapJobClaim, RewrapKeyUpdate};
     use chrono::Utc;
     use std::collections::{BTreeMap, HashMap};
     use tokio::sync::Mutex;
+
+    #[derive(Default)]
+    struct FakeAuditRepo {
+        logs: std::sync::Mutex<Vec<AuditLog>>,
+    }
+
+    #[async_trait::async_trait]
+    impl AuditRepository for FakeAuditRepo {
+        async fn record(&self, log: AuditLog) -> AppResult<()> {
+            self.logs
+                .lock()
+                .map_err(|_| AppError::Internal("audit test mutex poisoned".into()))?
+                .push(log);
+            Ok(())
+        }
+    }
+
+    async fn rewrap_keys<R>(
+        key_repo: Arc<R>,
+        crypto_service: Arc<dyn KmsCryptoService + Send + Sync>,
+        input: RewrapKeysInput,
+    ) -> AppResult<RewrapKeysOutput>
+    where
+        R: RewrapRepository + Send + Sync,
+    {
+        let mut actions = HashMap::new();
+        actions.insert(
+            input.caller_service.0.clone(),
+            [ControlAction::RewrapKeys].into_iter().collect(),
+        );
+        super::rewrap_keys(
+            key_repo,
+            crypto_service,
+            Arc::new(AuditService::new(Arc::new(FakeAuditRepo::default()))),
+            Arc::new(CompiledAcl {
+                actions,
+                ..CompiledAcl::default()
+            }),
+            input,
+        )
+        .await
+    }
+
+    fn input_with_caller(
+        target_master_version: i32,
+        batch_size: usize,
+        caller: &str,
+    ) -> RewrapKeysInput {
+        RewrapKeysInput {
+            target_master_version,
+            batch_size,
+            caller_service: ServiceId(caller.into()),
+            operation_id: Uuid::now_v7(),
+        }
+    }
 
     #[derive(Default)]
     struct RepoState {
@@ -227,6 +418,8 @@ mod tests {
             &self,
             _target_master_version: i32,
             owner: Uuid,
+            _caller_service: &ServiceId,
+            _operation_id: Uuid,
         ) -> AppResult<RewrapJobClaim> {
             let mut state = self.state.lock().await;
             if state.completed {
@@ -437,10 +630,7 @@ mod tests {
     }
 
     fn input(target: i32, batch_size: usize) -> RewrapKeysInput {
-        RewrapKeysInput {
-            target_master_version: target,
-            batch_size,
-        }
+        input_with_caller(target, batch_size, "test-admin")
     }
 
     #[tokio::test]
@@ -463,6 +653,85 @@ mod tests {
                     .is_ok()
             );
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rewrap_requires_dedicated_grant_and_audits_authenticated_caller() -> AppResult<()> {
+        let repo = Arc::new(FakeRepo::default());
+        repo.insert_key(11, 1, b"rotation secret").await;
+        let crypto = Arc::new(FakeCrypto::new(2, &[1, 2]));
+        let audit_repo = Arc::new(FakeAuditRepo::default());
+        let audit = Arc::new(AuditService::new(audit_repo.clone()));
+        let permitted_acl = Arc::new(CompiledAcl {
+            actions: HashMap::from([(
+                "trusted-admin".into(),
+                [ControlAction::RewrapKeys].into_iter().collect(),
+            )]),
+            ..CompiledAcl::default()
+        });
+        let operation_id = Uuid::now_v7();
+        let operation_id_string = operation_id.to_string();
+        let result = super::rewrap_keys(
+            repo.clone(),
+            crypto.clone(),
+            audit.clone(),
+            permitted_acl,
+            RewrapKeysInput {
+                target_master_version: 2,
+                batch_size: 1,
+                caller_service: ServiceId("trusted-admin".into()),
+                operation_id,
+            },
+        )
+        .await?;
+        assert!(result.completed);
+
+        {
+            let logs = audit_repo.logs.lock().unwrap();
+            assert!(logs.len() >= 2);
+            assert!(
+                logs.iter()
+                    .all(|log| log.caller_service.0 == "trusted-admin")
+            );
+            assert!(
+                logs.iter()
+                    .all(|log| log.operation_id.as_deref() == Some(operation_id_string.as_str()))
+            );
+        }
+
+        // A request body cannot grant itself authority: the trusted ID comes from the
+        // authenticated caller argument, and a different caller is denied before work.
+        let before_commits = repo.state.lock().await.commits;
+        let unauthorized_audit = Arc::new(FakeAuditRepo::default());
+        let unauthorized = super::rewrap_keys(
+            repo.clone(),
+            crypto,
+            Arc::new(AuditService::new(unauthorized_audit.clone())),
+            Arc::new(CompiledAcl {
+                actions: HashMap::from([(
+                    "trusted-admin".into(),
+                    [ControlAction::RewrapKeys].into_iter().collect(),
+                )]),
+                ..CompiledAcl::default()
+            }),
+            RewrapKeysInput {
+                target_master_version: 2,
+                batch_size: 1,
+                caller_service: ServiceId("payload-spoofed-admin".into()),
+                operation_id: Uuid::now_v7(),
+            },
+        )
+        .await;
+        assert!(matches!(unauthorized, Err(AppError::Unauthorized)));
+        assert_eq!(repo.state.lock().await.commits, before_commits);
+        let denial = unauthorized_audit.logs.lock().unwrap();
+        assert_eq!(denial.len(), 1);
+        assert_eq!(
+            denial[0].status,
+            crate::domain::audit::models::AuditStatus::AccessDenied
+        );
+        assert_eq!(denial[0].caller_service.0, "payload-spoofed-admin");
         Ok(())
     }
 
