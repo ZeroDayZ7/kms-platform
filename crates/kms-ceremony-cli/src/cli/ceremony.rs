@@ -16,6 +16,25 @@ pub async fn handle_interactive_ceremony(
     threshold: u8,
     output_dir: PathBuf,
 ) -> Result<()> {
+    handle_master_key_ceremony(socket_path, shares_count, threshold, output_dir, false).await
+}
+
+pub async fn handle_rotate_master_key(
+    socket_path: String,
+    shares_count: u8,
+    threshold: u8,
+    output_dir: PathBuf,
+) -> Result<()> {
+    handle_master_key_ceremony(socket_path, shares_count, threshold, output_dir, true).await
+}
+
+async fn handle_master_key_ceremony(
+    socket_path: String,
+    shares_count: u8,
+    threshold: u8,
+    output_dir: PathBuf,
+    rotate: bool,
+) -> Result<()> {
     if shares_count == 0 || threshold == 0 {
         bail!("Liczba udziałów i próg muszą być większe od zera.");
     }
@@ -25,17 +44,25 @@ pub async fn handle_interactive_ceremony(
 
     println!("[INFO] Łączenie z vHSM ({socket_path}) w celu wygenerowania Master Key...");
 
-    let request = HsmRequest::GenerateCeremony {
-        threshold,
-        total_shares: shares_count,
+    let request = if rotate {
+        HsmRequest::GenerateMasterKeyVersion {
+            threshold,
+            total_shares: shares_count,
+        }
+    } else {
+        HsmRequest::GenerateCeremony {
+            threshold,
+            total_shares: shares_count,
+        }
     };
 
     let response = send_hsm_request(&socket_path, &request, None)
         .await
         .context("Nie udało się połączyć z daemonem vHSM")?;
 
-    let raw_shares = match response {
-        HsmResponse::CeremonyGenerated { shares } => shares,
+    let (master_key_version, raw_shares) = match response {
+        HsmResponse::CeremonyGenerated { version, shares }
+        | HsmResponse::MasterKeyVersionGenerated { version, shares } => (version, shares),
         HsmResponse::Error { code, message } => bail!("Błąd HSM [{code}]: {message}"),
         _ => bail!("Otrzymano nieoczekiwaną odpowiedź z vHSM"),
     };
@@ -78,6 +105,7 @@ pub async fn handle_interactive_ceremony(
         // Zapis kontenera do pliku
         let file_path = write_share_file(
             &share_dir,
+            master_key_version,
             index,
             threshold,
             shares_count,

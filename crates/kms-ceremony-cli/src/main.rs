@@ -3,7 +3,7 @@ use clap::Parser;
 use kms_ceremony_cli::cli::args::{CliArgs, Commands};
 use kms_ceremony_cli::cli::ca_init::handle_ca_init;
 use kms_ceremony_cli::cli::ca_load::handle_ca_load;
-use kms_ceremony_cli::cli::ceremony::handle_interactive_ceremony;
+use kms_ceremony_cli::cli::ceremony::{handle_interactive_ceremony, handle_rotate_master_key};
 use kms_ceremony_cli::cli::crypto_ops::{handle_decrypt, handle_encrypt};
 use kms_ceremony_cli::cli::import_bootstrap::handle_import_bootstrap;
 use kms_ceremony_cli::cli::unseal::handle_unseal_hsm;
@@ -21,6 +21,15 @@ async fn main() -> Result<()> {
             output_dir,
         } => {
             handle_interactive_ceremony(socket_path, shares, threshold, output_dir).await?;
+        }
+
+        Commands::RotateMasterKey {
+            socket_path,
+            shares,
+            threshold,
+            output_dir,
+        } => {
+            handle_rotate_master_key(socket_path, shares, threshold, output_dir).await?;
         }
 
         Commands::Unseal {

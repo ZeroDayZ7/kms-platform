@@ -128,6 +128,12 @@ impl VhsmClient {
     }
 
     pub async fn encrypt(&self, plaintext: &[u8]) -> AppResult<Vec<u8>> {
+        self.encrypt_with_version(plaintext)
+            .await
+            .map(|(ciphertext, _)| ciphertext)
+    }
+
+    pub async fn encrypt_with_version(&self, plaintext: &[u8]) -> AppResult<(Vec<u8>, i32)> {
         let req = HsmRequest::Encrypt {
             key_id: "master_key".to_string(),
             key_version: None,
@@ -137,8 +143,11 @@ impl VhsmClient {
         match self.send_request(&req).await? {
             HsmResponse::Encrypted {
                 ciphertext,
-                key_version: _,
-            } => Ok(ciphertext),
+                key_version,
+            } if key_version > 0 => Ok((ciphertext, key_version as i32)),
+            HsmResponse::Encrypted { .. } => Err(AppError::crypto_error(
+                "vHSM returned an invalid master key version",
+            )),
             HsmResponse::Error { message, .. } => {
                 Err(AppError::crypto_error(format!("vHSM błąd: {message}")))
             }
@@ -147,17 +156,42 @@ impl VhsmClient {
     }
 
     pub async fn decrypt(&self, ciphertext: &[u8]) -> AppResult<Vec<u8>> {
+        self.decrypt_with_version(ciphertext, None)
+            .await
+            .map(|(plaintext, _)| plaintext)
+    }
+
+    pub async fn decrypt_with_version(
+        &self,
+        ciphertext: &[u8],
+        expected_version: Option<i32>,
+    ) -> AppResult<(Vec<u8>, i32)> {
+        let expected_version = expected_version
+            .map(|version| {
+                u32::try_from(version)
+                    .ok()
+                    .filter(|version| *version > 0)
+                    .ok_or_else(|| AppError::ValidationError("Invalid master key version".into()))
+            })
+            .transpose()?;
         let req = HsmRequest::Decrypt {
             key_id: "master_key".to_string(),
-            key_version: None,
+            key_version: expected_version,
             ciphertext: ciphertext.to_vec(),
         };
 
         match self.send_request(&req).await? {
             HsmResponse::Decrypted {
                 plaintext,
-                key_version: _,
-            } => Ok(plaintext),
+                key_version,
+            } if key_version > 0
+                && expected_version.is_none_or(|expected| expected == key_version) =>
+            {
+                Ok((plaintext, key_version as i32))
+            }
+            HsmResponse::Decrypted { .. } => Err(AppError::crypto_error(
+                "vHSM returned a mismatched master key version",
+            )),
             HsmResponse::Error { message, .. } => {
                 Err(AppError::crypto_error(format!("vHSM błąd: {message}")))
             }

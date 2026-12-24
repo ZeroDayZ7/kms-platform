@@ -19,7 +19,7 @@ pub async fn rewrap_keys_handler(
     AuthenticatedService(_caller): AuthenticatedService,
     Json(payload): Json<RewrapKeysRequest>,
 ) -> AppResult<Json<serde_json::Value>> {
-    let count = rewrap_keys(
+    let result = rewrap_keys(
         state.key_repo.clone(),
         state.crypto_service.clone(),
         RewrapKeysInput {
@@ -30,7 +30,9 @@ pub async fn rewrap_keys_handler(
     .await?;
 
     Ok(Json(serde_json::json!({
-        "rewrapped": count,
+        "rewrapped_this_run": result.rewrapped_this_run,
+        "total_rewrapped": result.total_rewrapped,
+        "completed": result.completed,
         "target_version": payload.target_version,
         "batch_size": payload.batch_size,
     })))

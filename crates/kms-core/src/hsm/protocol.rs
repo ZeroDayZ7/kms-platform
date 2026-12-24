@@ -1,4 +1,25 @@
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use zeroize::ZeroizeOnDrop;
+
+#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
+pub struct MasterKeyShares {
+    pub version: u32,
+    pub threshold: u8,
+    pub shares: Vec<(u8, String)>,
+}
+
+impl fmt::Debug for MasterKeyShares {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MasterKeyShares")
+            .field("version", &self.version)
+            .field("threshold", &self.threshold)
+            .field("share_count", &self.shares.len())
+            .field("shares", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum HsmRequest {
@@ -9,10 +30,13 @@ pub enum HsmRequest {
         threshold: u8,
         total_shares: u8,
     },
-    // Stare InitMasterKey zostawiamy np. do odzyskiwania
-    InitMasterKey {
+    LoadMasterKeyring {
+        active_version: u32,
+        versions: Vec<MasterKeyShares>,
+    },
+    GenerateMasterKeyVersion {
         threshold: u8,
-        shares: Vec<(u8, String)>,
+        total_shares: u8,
     },
     GenerateKek {
         algorithm: String,
@@ -81,6 +105,11 @@ pub enum HsmResponse {
     },
     // Odpowiedź z udziałami wygenerowanymi wewnątrz HSM
     CeremonyGenerated {
+        version: u32,
+        shares: Vec<(u8, String)>,
+    },
+    MasterKeyVersionGenerated {
+        version: u32,
         shares: Vec<(u8, String)>,
     },
     MasterKeyInitialized,

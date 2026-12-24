@@ -20,18 +20,28 @@ pub fn compute_sha256_hex(value: &str) -> String {
 //#region write_share_file
 pub async fn write_share_file(
     dir: &Path,
+    master_key_version: u32,
     index: u8,
     threshold: u8,
     total_shares: u8,
     container: EncryptedContainer,
 ) -> Result<PathBuf> {
-    let file_path = dir.join(format!("share_{index}.json"));
+    let file_path = dir.join(format!(
+        "master_key_v{master_key_version}_share_{index}.json"
+    ));
     let created_at = Utc::now();
 
     let container_json = serde_json::to_string(&container)?;
-    let sha256 = compute_sha256_hex(&container_json);
+    let sha256 = compute_share_record_sha256(
+        master_key_version,
+        index,
+        threshold,
+        total_shares,
+        &container_json,
+    );
 
     let record = ShareFileRecord {
+        master_key_version,
         index,
         threshold,
         total_shares,
@@ -66,7 +76,13 @@ pub async fn load_share_directory(dir: &Path) -> Result<Vec<ShareFileRecord>> {
 
         // --- WERYFIKACJA HASHA SHA-256 ---
         let container_json = serde_json::to_string(&record.container)?;
-        let expected_sha256 = compute_sha256_hex(&container_json);
+        let expected_sha256 = compute_share_record_sha256(
+            record.master_key_version,
+            record.index,
+            record.threshold,
+            record.total_shares,
+            &container_json,
+        );
 
         let record_bytes = record.share_sha256.as_bytes();
         let expected_bytes = expected_sha256.as_bytes();
@@ -84,6 +100,18 @@ pub async fn load_share_directory(dir: &Path) -> Result<Vec<ShareFileRecord>> {
     }
 
     Ok(records)
+}
+
+fn compute_share_record_sha256(
+    master_key_version: u32,
+    index: u8,
+    threshold: u8,
+    total_shares: u8,
+    container_json: &str,
+) -> String {
+    compute_sha256_hex(&format!(
+        "{master_key_version}:{index}:{threshold}:{total_shares}:{container_json}"
+    ))
 }
 
 #[cfg(test)]

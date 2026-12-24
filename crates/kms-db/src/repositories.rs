@@ -478,11 +478,63 @@ pub struct KeyDbRow {
     pub algorithm: String,
     pub version: i32,
     pub encrypted_key_data: Vec<u8>,
+    pub master_key_version: i32,
     pub public_key_pem: String,
     pub purpose: String,
     pub status: String,
     pub is_active: bool,
     pub created_at: DateTime<Utc>,
+}
+
+pub const KEY_MASTER_VERSION_WRITE_LOCK_KEY: i64 = 0x4B4D535F4D4B5752_i64;
+
+#[derive(Debug, Clone)]
+pub struct RewrapKeyUpdate {
+    pub id: Uuid,
+    pub expected_master_key_version: i32,
+    pub expected_ciphertext: Vec<u8>,
+    pub ciphertext: Vec<u8>,
+    pub master_key_version: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewrapJobClaim {
+    Acquired {
+        last_key_id: Option<Uuid>,
+        processed_count: u64,
+    },
+    Completed {
+        processed_count: u64,
+    },
+    Busy,
+}
+
+async fn lock_key_master_version_writes(
+    tx: &mut Transaction<'_, Postgres>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(KEY_MASTER_VERSION_WRITE_LOCK_KEY)
+        .execute(&mut **tx)
+        .await
+        .map(|_| ())
+}
+
+async fn ensure_master_key_version_not_stale(
+    tx: &mut Transaction<'_, Postgres>,
+    master_key_version: i32,
+) -> Result<(), sqlx::Error> {
+    let completed_version = sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT MAX(target_master_version) FROM key_rewrap_jobs WHERE status = 'Completed'",
+    )
+    .fetch_one(&mut **tx)
+    .await?
+    .unwrap_or(0);
+    if master_key_version < completed_version {
+        return Err(sqlx::Error::Protocol(format!(
+            "Master key version {master_key_version} is below completed rewrap floor {completed_version}"
+        )));
+    }
+    Ok(())
 }
 
 pub struct KeyQueries;
@@ -496,22 +548,27 @@ impl KeyQueries {
         algorithm: &str,
         version: u32,
         encrypted_key_data: &[u8],
+        master_key_version: i32,
         public_key_pem: &str,
         purpose: &str,
         status: &str,
         is_active: bool,
     ) -> Result<(), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        lock_key_master_version_writes(&mut tx).await?;
+        ensure_master_key_version_not_stale(&mut tx, master_key_version).await?;
         sqlx::query(
             r#"
             INSERT INTO keys (
-                id, service_id, algorithm, version, encrypted_key_data,
+                id, service_id, algorithm, version, encrypted_key_data, master_key_version,
                 public_key_pem, purpose, status, is_active, created_at
             ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, NOW()
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW()
             )
             ON CONFLICT (service_id, algorithm, version)
             DO UPDATE SET
                 encrypted_key_data = EXCLUDED.encrypted_key_data,
+                master_key_version = EXCLUDED.master_key_version,
                 public_key_pem = EXCLUDED.public_key_pem,
                 purpose = EXCLUDED.purpose,
                 status = EXCLUDED.status,
@@ -524,13 +581,14 @@ impl KeyQueries {
         .bind(algorithm)
         .bind(version as i32)
         .bind(encrypted_key_data)
+        .bind(master_key_version)
         .bind(public_key_pem)
         .bind(purpose)
         .bind(status)
         .bind(is_active)
-        .execute(pool)
-        .await
-        .map(|_| ())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
 
     pub async fn get_active_key(
@@ -539,7 +597,7 @@ impl KeyQueries {
         algorithm: &str,
     ) -> Result<Option<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE service_id = $1 AND algorithm = $2 AND is_active = true LIMIT 1",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE service_id = $1 AND algorithm = $2 AND is_active = true LIMIT 1",
         )
         .bind(service_id)
         .bind(algorithm)
@@ -554,7 +612,7 @@ impl KeyQueries {
         version: u32,
     ) -> Result<Option<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE service_id = $1 AND algorithm = $2 AND version = $3 LIMIT 1",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE service_id = $1 AND algorithm = $2 AND version = $3 LIMIT 1",
         )
         .bind(service_id)
         .bind(algorithm)
@@ -565,7 +623,7 @@ impl KeyQueries {
 
     pub async fn get_all_active_public_keys(pool: &PgPool) -> Result<Vec<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
         )
         .fetch_all(pool)
         .await
@@ -573,7 +631,7 @@ impl KeyQueries {
 
     pub async fn get_all_active_keys(pool: &PgPool) -> Result<Vec<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
         )
         .fetch_all(pool)
         .await
@@ -633,7 +691,11 @@ impl KeyQueries {
         encrypted_key_data: &[u8],
         public_key_pem: &str,
         purpose: &str,
+        master_key_version: i32,
     ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        lock_key_master_version_writes(&mut tx).await?;
+        ensure_master_key_version_not_stale(&mut tx, master_key_version).await?;
         let rows = sqlx::query(
             r#"
             WITH retired AS (
@@ -647,15 +709,16 @@ impl KeyQueries {
                 RETURNING id
             )
             INSERT INTO keys (
-                id, service_id, algorithm, version, encrypted_key_data,
+                id, service_id, algorithm, version, encrypted_key_data, master_key_version,
                 public_key_pem, purpose, status, is_active, created_at
             )
             VALUES (
-                $4, $1, $2, $5, $6, $7, $8, 'Active', TRUE, NOW()
+                $4, $1, $2, $5, $6, $7, $8, $9, 'Active', TRUE, NOW()
             )
             ON CONFLICT (service_id, algorithm, version)
             DO UPDATE SET
                 encrypted_key_data = EXCLUDED.encrypted_key_data,
+                master_key_version = EXCLUDED.master_key_version,
                 public_key_pem = EXCLUDED.public_key_pem,
                 purpose = EXCLUDED.purpose,
                 status = EXCLUDED.status,
@@ -669,17 +732,19 @@ impl KeyQueries {
         .bind(new_key_id)
         .bind(new_key_version as i32)
         .bind(encrypted_key_data)
+        .bind(master_key_version)
         .bind(public_key_pem)
         .bind(purpose)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
 
+        tx.commit().await?;
         Ok(rows.rows_affected() == 1)
     }
 
     pub async fn get_deprecated_keys_expired(pool: &PgPool) -> Result<Vec<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE status = 'Deprecated' ORDER BY created_at DESC",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE status = 'Deprecated' ORDER BY created_at DESC",
         )
         .fetch_all(pool)
         .await
@@ -689,7 +754,7 @@ impl KeyQueries {
         pool: &PgPool,
     ) -> Result<Vec<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys WHERE is_active = true ORDER BY service_id, algorithm, version DESC",
         )
         .fetch_all(pool)
         .await
@@ -697,56 +762,247 @@ impl KeyQueries {
 
     pub async fn get_all_keys(pool: &PgPool) -> Result<Vec<KeyDbRow>, sqlx::Error> {
         sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys ORDER BY created_at DESC",
+            "SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version, public_key_pem, purpose, status, is_active, created_at FROM keys ORDER BY created_at DESC",
         )
         .fetch_all(pool)
         .await
     }
+}
 
-    pub async fn update_encrypted_key(
+pub struct RewrapQueries;
+
+impl RewrapQueries {
+    pub async fn claim_job(
         pool: &PgPool,
-        key_id: Uuid,
-        encrypted_key_data: &[u8],
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE keys SET encrypted_key_data = $2 WHERE id = $1")
-            .bind(key_id)
-            .bind(encrypted_key_data)
-            .execute(pool)
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn get_keys_needing_rewrap(pool: &PgPool) -> Result<Vec<KeyDbRow>, sqlx::Error> {
-        sqlx::query_as::<_, KeyDbRow>(
-            "SELECT id, service_id, algorithm, version, encrypted_key_data, public_key_pem, purpose, status, is_active, created_at FROM keys ORDER BY created_at DESC",
+        target_master_version: i32,
+        owner: Uuid,
+        lease_seconds: i64,
+    ) -> Result<RewrapJobClaim, sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO key_rewrap_jobs (target_master_version) VALUES ($1) ON CONFLICT (target_master_version) DO NOTHING",
         )
-        .fetch_all(pool)
-        .await
-    }
+        .bind(target_master_version)
+        .execute(pool)
+        .await?;
 
-    pub async fn update_encrypted_keys_batch(
-        pool: &PgPool,
-        updates: Vec<(Uuid, Vec<u8>)>,
-    ) -> Result<usize, sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        let mut updated = 0usize;
+        let acquired = sqlx::query_as::<_, (Option<Uuid>, i64)>(
+            r#"
+            UPDATE key_rewrap_jobs
+            SET lease_owner = $2,
+                lease_expires_at = NOW() + ($3 * INTERVAL '1 second'),
+                updated_at = NOW()
+            WHERE target_master_version = $1
+              AND status = 'Running'
+              AND (lease_owner IS NULL OR lease_expires_at <= NOW() OR lease_owner = $2)
+            RETURNING last_key_id, processed_count
+            "#,
+        )
+        .bind(target_master_version)
+        .bind(owner)
+        .bind(lease_seconds)
+        .fetch_optional(pool)
+        .await?;
 
-        for (key_id, encrypted) in updates {
-            let res = sqlx::query("UPDATE keys SET encrypted_key_data = $2 WHERE id = $1")
-                .bind(key_id)
-                .bind(encrypted)
-                .execute(&mut *tx)
-                .await;
-
-            if let Err(err) = res {
-                tx.rollback().await?;
-                return Err(err);
-            }
-            updated += 1;
+        if let Some((last_key_id, processed_count)) = acquired {
+            return Ok(RewrapJobClaim::Acquired {
+                last_key_id,
+                processed_count: u64::try_from(processed_count).map_err(|_| {
+                    sqlx::Error::Protocol("Negative rewrap progress count".to_string())
+                })?,
+            });
         }
 
+        let status = sqlx::query_as::<_, (String, i64)>(
+            "SELECT status, processed_count FROM key_rewrap_jobs WHERE target_master_version = $1",
+        )
+        .bind(target_master_version)
+        .fetch_one(pool)
+        .await?;
+        if status.0 == "Completed" {
+            Ok(RewrapJobClaim::Completed {
+                processed_count: u64::try_from(status.1).map_err(|_| {
+                    sqlx::Error::Protocol("Negative rewrap progress count".to_string())
+                })?,
+            })
+        } else {
+            Ok(RewrapJobClaim::Busy)
+        }
+    }
+
+    pub async fn renew_lease(
+        pool: &PgPool,
+        target_master_version: i32,
+        owner: Uuid,
+        lease_seconds: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let result = sqlx::query(
+            r#"
+            UPDATE key_rewrap_jobs
+            SET lease_expires_at = NOW() + ($3 * INTERVAL '1 second'), updated_at = NOW()
+            WHERE target_master_version = $1 AND status = 'Running'
+              AND lease_owner = $2 AND lease_expires_at > NOW()
+            "#,
+        )
+        .bind(target_master_version)
+        .bind(owner)
+        .bind(lease_seconds)
+        .execute(pool)
+        .await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn get_batch(
+        pool: &PgPool,
+        target_master_version: i32,
+        after_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<KeyDbRow>, sqlx::Error> {
+        sqlx::query_as::<_, KeyDbRow>(
+            r#"
+            SELECT id, service_id, algorithm, version, encrypted_key_data, master_key_version,
+                   public_key_pem, purpose, status, is_active, created_at
+            FROM keys
+            WHERE master_key_version < $1 AND ($2::uuid IS NULL OR id > $2)
+            ORDER BY id ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(target_master_version)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+    }
+
+    pub async fn commit_batch(
+        pool: &PgPool,
+        target_master_version: i32,
+        owner: Uuid,
+        lease_seconds: i64,
+        last_key_id: Uuid,
+        updates: Vec<RewrapKeyUpdate>,
+    ) -> Result<usize, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        lock_key_master_version_writes(&mut tx).await?;
+        ensure_master_key_version_not_stale(&mut tx, target_master_version).await?;
+        let mut updated = 0usize;
+        for update in updates {
+            let result = sqlx::query(
+                r#"
+                UPDATE keys
+                SET encrypted_key_data = $4, master_key_version = $5
+                WHERE id = $1 AND master_key_version = $2 AND encrypted_key_data = $3
+                "#,
+            )
+            .bind(update.id)
+            .bind(update.expected_master_key_version)
+            .bind(update.expected_ciphertext)
+            .bind(update.ciphertext)
+            .bind(update.master_key_version)
+            .execute(&mut *tx)
+            .await?;
+            updated += result.rows_affected() as usize;
+        }
+
+        let checkpoint = sqlx::query(
+            r#"
+            UPDATE key_rewrap_jobs
+            SET last_key_id = $3,
+                processed_count = processed_count + $4,
+                lease_expires_at = NOW() + ($5 * INTERVAL '1 second'),
+                updated_at = NOW()
+            WHERE target_master_version = $1 AND status = 'Running'
+              AND lease_owner = $2 AND lease_expires_at > NOW()
+            "#,
+        )
+        .bind(target_master_version)
+        .bind(owner)
+        .bind(last_key_id)
+        .bind(updated as i64)
+        .bind(lease_seconds)
+        .execute(&mut *tx)
+        .await?;
+        if checkpoint.rows_affected() != 1 {
+            return Err(sqlx::Error::Protocol(
+                "Rewrap lease was lost before checkpoint commit".to_string(),
+            ));
+        }
         tx.commit().await?;
         Ok(updated)
+    }
+
+    pub async fn finish_or_restart(
+        pool: &PgPool,
+        target_master_version: i32,
+        owner: Uuid,
+        lease_seconds: i64,
+    ) -> Result<bool, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        lock_key_master_version_writes(&mut tx).await?;
+        let has_pending = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM keys WHERE master_key_version < $1)",
+        )
+        .bind(target_master_version)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let status = if has_pending { "Running" } else { "Completed" };
+        let result = sqlx::query(
+            r#"
+            UPDATE key_rewrap_jobs
+            SET status = $3,
+                last_key_id = $4,
+                lease_owner = CASE WHEN $3 = 'Completed' THEN NULL ELSE lease_owner END,
+                lease_expires_at = CASE WHEN $3 = 'Completed' THEN NULL
+                    ELSE NOW() + ($5 * INTERVAL '1 second') END,
+                completed_at = CASE WHEN $3 = 'Completed' THEN NOW() ELSE NULL END,
+                updated_at = NOW()
+            WHERE target_master_version = $1 AND status = 'Running'
+              AND lease_owner = $2 AND lease_expires_at > NOW()
+            "#,
+        )
+        .bind(target_master_version)
+        .bind(owner)
+        .bind(status)
+        .bind(None::<Uuid>)
+        .bind(lease_seconds)
+        .execute(&mut *tx)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(sqlx::Error::Protocol(
+                "Rewrap lease was lost before completion verification".to_string(),
+            ));
+        }
+        if !has_pending {
+            sqlx::query(
+                r#"
+                UPDATE key_rewrap_jobs
+                SET status = 'Completed', lease_owner = NULL, lease_expires_at = NULL,
+                    completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+                WHERE target_master_version < $1 AND status = 'Running'
+                "#,
+            )
+            .bind(target_master_version)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(!has_pending)
+    }
+
+    pub async fn release_lease(
+        pool: &PgPool,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE key_rewrap_jobs SET lease_owner = NULL, lease_expires_at = NULL, updated_at = NOW() WHERE target_master_version = $1 AND status = 'Running' AND lease_owner = $2",
+        )
+        .bind(target_master_version)
+        .bind(owner)
+        .execute(pool)
+        .await
+        .map(|_| ())
     }
 }
 

@@ -1,7 +1,10 @@
 use chrono::{DateTime, Utc};
 use kms_db::{
     PgPool,
-    repositories::{KeyDbRow, KeyQueries},
+    repositories::{
+        KeyDbRow, KeyQueries, RewrapJobClaim as DbRewrapJobClaim,
+        RewrapKeyUpdate as DbRewrapKeyUpdate, RewrapQueries,
+    },
 };
 use uuid::Uuid;
 
@@ -40,6 +43,7 @@ impl KeyRepository for PgKeyRepository {
             &format!("{:?}", key_pair.algorithm),
             key_pair.version,
             &key_pair.encrypted_private_key.ciphertext,
+            key_pair.encrypted_private_key.master_key_version,
             &key_pair.public_key_pem,
             &format!("{:?}", key_pair.purpose),
             &status,
@@ -205,6 +209,7 @@ impl KeyRepository for PgKeyRepository {
             &new_key.encrypted_private_key.ciphertext,
             &new_key.public_key_pem,
             &format!("{:?}", new_key.purpose),
+            new_key.encrypted_private_key.master_key_version,
         )
         .await
         .map_err(|err| {
@@ -272,64 +277,107 @@ impl KeyRepository for PgKeyRepository {
 
         rows.into_iter().map(map_key_row).collect()
     }
+}
 
-    async fn update_encrypted_key(
+impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
+    async fn claim_rewrap_job(
         &self,
-        key_id: &Uuid,
-        encrypted: EncryptedPrivateKey,
-    ) -> AppResult<()> {
-        KeyQueries::update_encrypted_key(&self.pool, *key_id, &encrypted.ciphertext)
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> AppResult<crate::domain::keys::repository::RewrapJobClaim> {
+        match RewrapQueries::claim_job(&self.pool, target_master_version, owner, 60)
             .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
-        Ok(())
-    }
-
-    async fn get_keys_needing_rewrap(
-        &self,
-        current_master_version: i32,
-        batch_size: usize,
-    ) -> AppResult<Vec<KeyPairEntity>> {
-        let _ = current_master_version;
-        let rows = KeyQueries::get_keys_needing_rewrap(&self.pool)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
-        let mut out = Vec::new();
-        for row in rows.into_iter().take(batch_size) {
-            out.push(map_key_row(row)?);
+            .map_err(database_error)?
+        {
+            DbRewrapJobClaim::Acquired {
+                last_key_id,
+                processed_count,
+            } => Ok(crate::domain::keys::repository::RewrapJobClaim::Acquired {
+                last_key_id,
+                processed_count,
+            }),
+            DbRewrapJobClaim::Completed { processed_count } => {
+                Ok(crate::domain::keys::repository::RewrapJobClaim::Completed { processed_count })
+            }
+            DbRewrapJobClaim::Busy => Err(AppError::Conflict(
+                "A rewrap worker already owns this target version".into(),
+            )),
         }
-        Ok(out)
     }
 
-    async fn update_encrypted_keys_batch(
-        &self,
-        updates: Vec<(Uuid, EncryptedPrivateKey, i32)>,
-    ) -> AppResult<usize> {
-        let batch: Vec<(Uuid, Vec<u8>)> = updates
-            .into_iter()
-            .map(|(key_id, encrypted, _)| (key_id, encrypted.ciphertext))
-            .collect();
-
-        KeyQueries::update_encrypted_keys_batch(&self.pool, batch)
+    async fn renew_rewrap_lease(&self, target_master_version: i32, owner: Uuid) -> AppResult<bool> {
+        RewrapQueries::renew_lease(&self.pool, target_master_version, owner, 60)
             .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })
+            .map_err(database_error)
     }
+
+    async fn get_rewrap_batch(
+        &self,
+        target_master_version: i32,
+        after_id: Option<Uuid>,
+        limit: usize,
+    ) -> AppResult<Vec<KeyPairEntity>> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| AppError::ValidationError("Rewrap batch size is too large".into()))?;
+        let rows = RewrapQueries::get_batch(&self.pool, target_master_version, after_id, limit)
+            .await
+            .map_err(database_error)?;
+        rows.into_iter().map(map_key_row).collect()
+    }
+
+    async fn commit_rewrap_batch(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+        last_key_id: Uuid,
+        updates: Vec<crate::domain::keys::repository::RewrapKeyUpdate>,
+    ) -> AppResult<usize> {
+        let mut db_updates = Vec::with_capacity(updates.len());
+        for update in updates {
+            if update.encrypted.master_key_version != target_master_version {
+                return Err(AppError::ValidationError(
+                    "Rewrap ciphertext was not encrypted by the target master key version".into(),
+                ));
+            }
+            db_updates.push(DbRewrapKeyUpdate {
+                id: update.id,
+                expected_master_key_version: update.expected_master_key_version,
+                expected_ciphertext: update.expected_ciphertext,
+                ciphertext: update.encrypted.ciphertext,
+                master_key_version: update.encrypted.master_key_version,
+            });
+        }
+        RewrapQueries::commit_batch(
+            &self.pool,
+            target_master_version,
+            owner,
+            60,
+            last_key_id,
+            db_updates,
+        )
+        .await
+        .map_err(database_error)
+    }
+
+    async fn finish_or_restart_rewrap(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> AppResult<bool> {
+        RewrapQueries::finish_or_restart(&self.pool, target_master_version, owner, 60)
+            .await
+            .map_err(database_error)
+    }
+
+    async fn release_rewrap_lease(&self, target_master_version: i32, owner: Uuid) -> AppResult<()> {
+        RewrapQueries::release_lease(&self.pool, target_master_version, owner)
+            .await
+            .map_err(database_error)
+    }
+}
+
+fn database_error(err: sqlx::Error) -> AppError {
+    AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
 }
 
 fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
@@ -382,7 +430,7 @@ fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
         public_key_pem: row.public_key_pem,
         encrypted_private_key: EncryptedPrivateKey {
             ciphertext: row.encrypted_key_data,
-            master_key_version: 0,
+            master_key_version: row.master_key_version,
         },
         version: row.version as u32,
         status,

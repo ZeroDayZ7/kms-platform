@@ -106,8 +106,10 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
             .map_err(|e| AppError::crypto_error_with_source(format!("RNG error: {e}"), e))?;
 
         let plaintext = SecretBytes::new(key_bytes.to_vec());
-        let wrapped = self.client.encrypt(plaintext.as_bytes()).await?;
-        let version = self.current_master_key_version().await?;
+        let (wrapped, version) = self
+            .client
+            .encrypt_with_version(plaintext.as_bytes())
+            .await?;
 
         Ok(GeneratedDataKey {
             algorithm,
@@ -118,16 +120,25 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
     }
 
     async fn encrypt_private_key(&self, private_key: &[u8]) -> AppResult<EncryptedPrivateKey> {
-        let ciphertext = self.client.encrypt(private_key).await?;
+        let (ciphertext, master_key_version) =
+            self.client.encrypt_with_version(private_key).await?;
 
         Ok(EncryptedPrivateKey {
             ciphertext,
-            master_key_version: self.current_master_key_version().await?,
+            master_key_version,
         })
     }
 
     async fn decrypt_private_key(&self, encrypted: &EncryptedPrivateKey) -> AppResult<Vec<u8>> {
-        let plaintext = self.client.decrypt(&encrypted.ciphertext).await?;
+        let (plaintext, decrypted_version) = self
+            .client
+            .decrypt_with_version(&encrypted.ciphertext, Some(encrypted.master_key_version))
+            .await?;
+        if decrypted_version != encrypted.master_key_version {
+            return Err(AppError::crypto_error(
+                "vHSM decrypted with an unexpected master key version",
+            ));
+        }
         Ok(plaintext)
     }
 

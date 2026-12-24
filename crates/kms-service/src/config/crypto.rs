@@ -122,7 +122,6 @@ impl<'de> Deserialize<'de> for ExpirationCheckIntervalSecs {
 pub struct CryptoSettings {
     #[serde(default = "default_hsm_socket_path")]
     pub hsm_socket_path: String,
-    pub current_master_key_version: i32,
     pub default_key_ttl_days: KeyTtlDays,
     pub grace_period_minutes: GracePeriodMinutes,
     #[serde(default = "default_hsm_timeout_secs")]
@@ -169,7 +168,6 @@ mod tests {
     fn test_crypto_settings_deserialization() {
         let toml_data = r#"
             hsm_socket_path = "/run/vhsm/vhsm.sock"
-            current_master_key_version = 1
             default_key_ttl_days = 365
             grace_period_minutes = 30
             enable_http_rewrap = false
@@ -177,7 +175,6 @@ mod tests {
 
         let settings: CryptoSettings = toml::from_str(toml_data).unwrap();
         assert_eq!(settings.hsm_socket_path, "/run/vhsm/vhsm.sock");
-        assert_eq!(settings.current_master_key_version, 1);
         assert_eq!(*settings.default_key_ttl_days, 365);
         assert_eq!(*settings.grace_period_minutes, 30);
         assert_eq!(*settings.cache_cleanup_interval_secs, 60);

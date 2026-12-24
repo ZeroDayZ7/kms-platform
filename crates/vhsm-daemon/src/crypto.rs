@@ -87,6 +87,96 @@ pub fn encrypt_bytes(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     Ok(payload)
 }
 
+#[cfg(unix)]
+pub fn encrypt_versioned_bytes(
+    key: &[u8],
+    key_version: u32,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, String> {
+    if key_version == 0 {
+        return Err("Master key version must be greater than zero".to_string());
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
+    let version = key_version.to_be_bytes();
+    let mut aad = b"VKMS".to_vec();
+    aad.extend_from_slice(&version);
+
+    let mut nonce_bytes = Zeroizing::new([0u8; 12]);
+    OsRng.fill_bytes(nonce_bytes.as_mut());
+    let nonce = Nonce::from_slice(nonce_bytes.as_ref());
+    let ciphertext = cipher
+        .encrypt(
+            nonce,
+            aes_gcm::aead::Payload {
+                msg: plaintext,
+                aad: &aad,
+            },
+        )
+        .map_err(|err| format!("Encryption failed: {err}"))?;
+
+    let mut payload = aad;
+    payload.extend_from_slice(nonce_bytes.as_ref());
+    payload.extend_from_slice(&ciphertext);
+    Ok(payload)
+}
+
+#[cfg(unix)]
+pub fn decrypt_versioned_bytes(
+    key: &[u8],
+    expected_version: Option<u32>,
+    payload: &[u8],
+) -> Result<(Zeroizing<Vec<u8>>, u32), String> {
+    const HEADER_LEN: usize = 8;
+    const NONCE_LEN: usize = 12;
+    const TAG_LEN: usize = 16;
+    if payload.len() < HEADER_LEN + NONCE_LEN + TAG_LEN || &payload[..4] != b"VKMS" {
+        return Err("Invalid versioned ciphertext envelope".to_string());
+    }
+
+    let version = u32::from_be_bytes(
+        payload[4..HEADER_LEN]
+            .try_into()
+            .map_err(|_| "Invalid master key version header".to_string())?,
+    );
+    if version == 0 || expected_version.is_some_and(|expected| expected != version) {
+        return Err("Ciphertext master key version mismatch".to_string());
+    }
+
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
+    let (aad, rest) = payload.split_at(HEADER_LEN);
+    let (nonce_bytes, ciphertext) = rest.split_at(NONCE_LEN);
+    let nonce = Nonce::from_slice(nonce_bytes);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            aes_gcm::aead::Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
+        .map_err(|err| format!("Decryption failed: {err}"))?;
+    Ok((Zeroizing::new(plaintext), version))
+}
+
+#[cfg(unix)]
+pub fn version_from_envelope(payload: &[u8]) -> Result<u32, String> {
+    if payload.len() < 8 || &payload[..4] != b"VKMS" {
+        return Err("Invalid versioned ciphertext envelope".to_string());
+    }
+    let version = u32::from_be_bytes(
+        payload[4..8]
+            .try_into()
+            .map_err(|_| "Invalid master key version header".to_string())?,
+    );
+    if version == 0 {
+        return Err("Master key version must be greater than zero".to_string());
+    }
+    Ok(version)
+}
+
 #[cfg(any(unix, test))]
 #[allow(dead_code)]
 pub fn decrypt_bytes(key: &[u8], payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {

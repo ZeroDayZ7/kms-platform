@@ -333,7 +333,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .context("Krytyczny błąd inicjalizacji AppState")?;
 
-            let count = rewrap_keys(
+            let result = rewrap_keys(
                 state.key_repo.clone(),
                 state.crypto_service.clone(),
                 RewrapKeysInput {
@@ -345,8 +345,8 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             .context("Failed to rewrap keys")?;
 
             info!(
-                "✅ Rewrapped {} keys to master version {}",
-                count, target_version
+                "✅ Rewrapped {} keys in this run ({} total) to master version {}; completed={}",
+                result.rewrapped_this_run, result.total_rewrapped, target_version, result.completed
             );
         }
     }

@@ -104,6 +104,84 @@ mod local_crypto {
             Ok(payload)
         }
 
+        pub fn encrypt_versioned_bytes(
+            key: &[u8],
+            key_version: u32,
+            plaintext: &[u8],
+        ) -> Result<Vec<u8>, String> {
+            if key_version == 0 {
+                return Err("Master key version must be greater than zero".to_string());
+            }
+            let cipher = Aes256Gcm::new_from_slice(key)
+                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
+            let mut aad = b"VKMS".to_vec();
+            aad.extend_from_slice(&key_version.to_be_bytes());
+            let mut nonce_bytes = Zeroizing::new([0u8; 12]);
+            OsRng.fill_bytes(nonce_bytes.as_mut());
+            let nonce = Nonce::from_slice(nonce_bytes.as_ref());
+            let ciphertext = cipher
+                .encrypt(
+                    nonce,
+                    aes_gcm::aead::Payload {
+                        msg: plaintext,
+                        aad: &aad,
+                    },
+                )
+                .map_err(|err| format!("Encryption failed: {err}"))?;
+            let mut payload = aad;
+            payload.extend_from_slice(nonce_bytes.as_ref());
+            payload.extend_from_slice(&ciphertext);
+            Ok(payload)
+        }
+
+        pub fn decrypt_versioned_bytes(
+            key: &[u8],
+            expected_version: Option<u32>,
+            payload: &[u8],
+        ) -> Result<(Zeroizing<Vec<u8>>, u32), String> {
+            if payload.len() < 36 || &payload[..4] != b"VKMS" {
+                return Err("Invalid versioned ciphertext envelope".to_string());
+            }
+            let version = u32::from_be_bytes(
+                payload[4..8]
+                    .try_into()
+                    .map_err(|_| "Invalid master key version header".to_string())?,
+            );
+            if version == 0 || expected_version.is_some_and(|expected| expected != version) {
+                return Err("Ciphertext master key version mismatch".to_string());
+            }
+            let cipher = Aes256Gcm::new_from_slice(key)
+                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
+            let (aad, rest) = payload.split_at(8);
+            let (nonce_bytes, ciphertext) = rest.split_at(12);
+            let nonce = Nonce::from_slice(nonce_bytes);
+            let plaintext = cipher
+                .decrypt(
+                    nonce,
+                    aes_gcm::aead::Payload {
+                        msg: ciphertext,
+                        aad,
+                    },
+                )
+                .map_err(|err| format!("Decryption failed: {err}"))?;
+            Ok((Zeroizing::new(plaintext), version))
+        }
+
+        pub fn version_from_envelope(payload: &[u8]) -> Result<u32, String> {
+            if payload.len() < 8 || &payload[..4] != b"VKMS" {
+                return Err("Invalid versioned ciphertext envelope".to_string());
+            }
+            let version = u32::from_be_bytes(
+                payload[4..8]
+                    .try_into()
+                    .map_err(|_| "Invalid master key version header".to_string())?,
+            );
+            if version == 0 {
+                return Err("Master key version must be greater than zero".to_string());
+            }
+            Ok(version)
+        }
+
         pub fn decrypt_bytes(key: &[u8], payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
             if payload.len() < 12 {
                 return Err("Ciphertext payload too short".to_string());
@@ -441,6 +519,13 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 Ok((raw_master_key, shares)) => {
                     let mut guard = state.write().await;
 
+                    if guard.initialized {
+                        return HsmResponse::Error {
+                            code: 409,
+                            message: "vHSM keyring is already initialized".to_string(),
+                        };
+                    }
+
                     guard.master_key = Some(raw_master_key);
                     guard.initialized = true;
                     guard.active_key_version = 1;
@@ -449,7 +534,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                     // LOGI DIAGNOSTYCZNE
                     tracing::info!("vHSM wygenerował wewnątrz nowy Master Key i podzielił go SSS.");
 
-                    HsmResponse::CeremonyGenerated { shares }
+                    HsmResponse::CeremonyGenerated { version: 1, shares }
                 }
 
                 Err(msg) => HsmResponse::Error {
@@ -459,44 +544,119 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             }
         }
 
-        HsmRequest::InitMasterKey { threshold, shares } => {
-            if threshold == 0 {
+        HsmRequest::LoadMasterKeyring {
+            active_version,
+            versions,
+        } => {
+            if active_version == 0 || versions.is_empty() {
                 return HsmResponse::Error {
                     code: 400,
-                    message: "Threshold must be greater than zero.".to_string(),
+                    message: "A non-empty keyring and active version are required".to_string(),
                 };
             }
-
-            if shares.len() < threshold as usize {
+            let mut keyring = std::collections::BTreeMap::new();
+            for entry in versions {
+                if entry.version == 0 || entry.threshold == 0 {
+                    return HsmResponse::Error {
+                        code: 400,
+                        message: "Master key versions and thresholds must be positive".to_string(),
+                    };
+                }
+                if entry.shares.len() < entry.threshold as usize {
+                    return HsmResponse::Error {
+                        code: 422,
+                        message: format!(
+                            "Insufficient shares for master key version {}",
+                            entry.version
+                        ),
+                    };
+                }
+                let recovered = match crypto::reconstruct_master_key(&entry.shares) {
+                    Ok(key) => key,
+                    Err(msg) => {
+                        return HsmResponse::Error {
+                            code: 422,
+                            message: msg,
+                        };
+                    }
+                };
+                if keyring.insert(entry.version, recovered).is_some() {
+                    return HsmResponse::Error {
+                        code: 400,
+                        message: format!("Duplicate master key version {}", entry.version),
+                    };
+                }
+            }
+            if keyring
+                .keys()
+                .next_back()
+                .is_some_and(|version| *version != active_version)
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "The active master key must be the highest loaded version".to_string(),
+                };
+            }
+            let Some(active_key) = keyring.remove(&active_version) else {
                 return HsmResponse::Error {
                     code: 422,
-                    message: format!(
-                        "Insufficient shares: {} provided, {} required.",
-                        shares.len(),
-                        threshold
-                    ),
+                    message: "Active master key version is not present in the keyring".to_string(),
+                };
+            };
+            let mut guard = state.write().await;
+            if guard.initialized {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "vHSM keyring is already initialized".to_string(),
                 };
             }
+            guard.master_key = Some(active_key);
+            guard.retired_master_keys = keyring;
+            guard.active_key_version = active_version;
+            guard.initialized = true;
+            guard.cancel_unseal_timer();
+            HsmResponse::MasterKeyInitialized
+        }
 
-            match crypto::reconstruct_master_key(&shares) {
-                Ok(recovered) => {
-                    let mut guard = state.write().await;
-
-                    guard.master_key = Some(recovered);
-                    guard.initialized = true;
-                    guard.active_key_version = 1;
-                    guard.cancel_unseal_timer();
-
-                    tracing::info!("vHSM został pomyślnie odblokowany kluczem głównym.");
-
-                    HsmResponse::MasterKeyInitialized
-                }
-
-                Err(msg) => HsmResponse::Error {
-                    code: 422,
-                    message: msg,
-                },
+        HsmRequest::GenerateMasterKeyVersion {
+            threshold,
+            total_shares,
+        } => {
+            if threshold == 0 || total_shares == 0 || threshold > total_shares {
+                return HsmResponse::Error {
+                    code: 400,
+                    message: "Invalid share threshold or total share count".to_string(),
+                };
             }
+            let (new_key, shares) =
+                match crypto::generate_and_split_master_key(total_shares, threshold) {
+                    Ok(result) => result,
+                    Err(message) => return HsmResponse::Error { code: 500, message },
+                };
+            let mut guard = state.write().await;
+            if !guard.initialized {
+                return HsmResponse::Error {
+                    code: 403,
+                    message: "vHSM must be unsealed before master key rotation".to_string(),
+                };
+            }
+            let Some(version) = guard.active_key_version.checked_add(1) else {
+                return HsmResponse::Error {
+                    code: 500,
+                    message: "Master key version counter exhausted".to_string(),
+                };
+            };
+            let Some(old_active) = guard.master_key.take() else {
+                return HsmResponse::Error {
+                    code: 500,
+                    message: "Initialized vHSM has no active master key".to_string(),
+                };
+            };
+            let old_version = guard.active_key_version;
+            guard.retired_master_keys.insert(old_version, old_active);
+            guard.master_key = Some(new_key);
+            guard.active_key_version = version;
+            HsmResponse::MasterKeyVersionGenerated { version, shares }
         }
 
         HsmRequest::GenerateKek { algorithm } => {
@@ -525,7 +685,11 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             use rand::RngCore;
             rand::rngs::OsRng.fill_bytes(kek.as_mut());
 
-            let wrapped_kek = match crypto::encrypt_bytes(root_key.as_ref(), kek.as_ref()) {
+            let wrapped_kek = match crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                root_key_version,
+                kek.as_ref(),
+            ) {
                 Ok(value) => value,
                 Err(msg) => {
                     return HsmResponse::Error {
@@ -550,7 +714,11 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             algorithm,
         } => {
             let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
+            let wrapped_kek_version = match crypto::version_from_envelope(&wrapped_kek) {
+                Ok(version) => version,
+                Err(message) => return HsmResponse::Error { code: 422, message },
+            };
+            let root_key = match guard.master_key_for_version(wrapped_kek_version) {
                 Some(key) => key,
                 None => {
                     return HsmResponse::Error {
@@ -581,8 +749,12 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            let kek = match crypto::decrypt_bytes(root_key.as_ref(), &wrapped_kek) {
-                Ok(value) => value,
+            let kek = match crypto::decrypt_versioned_bytes(
+                root_key.as_ref(),
+                Some(wrapped_kek_version),
+                &wrapped_kek,
+            ) {
+                Ok((value, _)) => value,
                 Err(msg) => {
                     return HsmResponse::Error {
                         code: 500,
@@ -636,19 +808,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             validity_days,
             algorithm,
         } => {
-            let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
-                Some(k) => k,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-            drop(guard);
-
             if algorithm.trim() != "ECDSA_P256" {
                 return HsmResponse::Error {
                     code: 400,
@@ -682,8 +841,18 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let cert_pem = cert_pem;
 
             let guard2 = state.read().await;
-            let root_key2 = guard2.master_key.as_ref().unwrap();
-            let wrapped = match crypto::encrypt_bytes(root_key2.as_ref(), private_vec.as_ref()) {
+            let Some(root_key) = guard2.master_key.as_ref() else {
+                return HsmResponse::Error {
+                    code: 403,
+                    message: "vHSM is locked. Master key must be initialized first.".to_string(),
+                };
+            };
+            let version = guard2.active_key_version;
+            let wrapped = match crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                version,
+                private_vec.as_ref(),
+            ) {
                 Ok(v) => v,
                 Err(msg) => {
                     return HsmResponse::Error {
@@ -693,18 +862,19 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 }
             };
 
-            let version = guard2.active_key_version;
-
-            let encrypted_private_key =
-                match crypto::encrypt_bytes(root_key2.as_ref(), cert_private_vec.as_ref()) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        return HsmResponse::Error {
-                            code: 500,
-                            message: msg,
-                        };
-                    }
-                };
+            let encrypted_private_key = match crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                version,
+                cert_private_vec.as_ref(),
+            ) {
+                Ok(v) => v,
+                Err(msg) => {
+                    return HsmResponse::Error {
+                        code: 500,
+                        message: msg,
+                    };
+                }
+            };
 
             HsmResponse::RootCaKeyGenerated {
                 encrypted_private_key,
@@ -720,13 +890,13 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             encrypted_private_key,
         } => {
             // Ensure unsealed
-            let (root_key_opt, version) = {
-                let guard = state.read().await;
-                (guard.master_key.as_ref().cloned(), guard.active_key_version)
+            let blob_version = match crypto::version_from_envelope(&encrypted_private_key) {
+                Ok(version) => version,
+                Err(message) => return HsmResponse::Error { code: 422, message },
             };
-
-            let root_key = match root_key_opt {
-                Some(k) => k,
+            let guard = state.read().await;
+            let root_key = match guard.master_key_for_version(blob_version) {
+                Some(key) => key,
                 None => {
                     return HsmResponse::Error {
                         code: 403,
@@ -737,8 +907,12 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             };
 
             // Decrypt the encrypted_private_key into RAM (Zeroizing)
-            let decrypted = match crypto::decrypt_bytes(root_key.as_ref(), &encrypted_private_key) {
-                Ok(z) => z,
+            let decrypted = match crypto::decrypt_versioned_bytes(
+                root_key.as_ref(),
+                Some(blob_version),
+                &encrypted_private_key,
+            ) {
+                Ok((z, _)) => z,
                 Err(msg) => {
                     return HsmResponse::Error {
                         code: 422,
@@ -748,6 +922,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             };
 
             // Store loaded key in state.active_ca_keys
+            drop(guard);
             let mut guard_w = state.write().await;
             guard_w
                 .active_ca_keys
@@ -861,7 +1036,11 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             rand::rngs::OsRng.fill_bytes(password_bytes.as_mut());
 
             // Encrypt (wrap) the raw password bytes with the root key
-            let wrapped = match crypto::encrypt_bytes(root_key.as_ref(), password_bytes.as_ref()) {
+            let wrapped = match crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                key_version,
+                password_bytes.as_ref(),
+            ) {
                 Ok(v) => v,
                 Err(msg) => {
                     // ensure zeroize of password happens automatically
@@ -920,7 +1099,11 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             }
 
             let version = guard.active_key_version;
-            let res = crypto::encrypt_bytes(root_key.as_ref(), plaintext.as_ref());
+            let res = crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                guard.active_key_version,
+                plaintext.as_ref(),
+            );
 
             match res {
                 Ok(ciphertext) => HsmResponse::Encrypted {
@@ -978,8 +1161,11 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let (cert_private_bytes, cert_public_key, cert_pem) = cert_material;
             let cert_private_vec = Zeroizing::new(cert_private_bytes);
 
-            let wrapped = match crypto::encrypt_bytes(root_key.as_ref(), cert_private_vec.as_ref())
-            {
+            let wrapped = match crypto::encrypt_versioned_bytes(
+                root_key.as_ref(),
+                guard.active_key_version,
+                cert_private_vec.as_ref(),
+            ) {
                 Ok(v) => v,
                 Err(msg) => {
                     return HsmResponse::Error {
@@ -1012,35 +1198,30 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
-                Some(k) => k,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
+            let version = match crypto::version_from_envelope(&ciphertext) {
+                Ok(version) => version,
+                Err(message) => return HsmResponse::Error { code: 422, message },
             };
-
-            if let Some(req_ver) = key_version {
-                if req_ver != guard.active_key_version {
-                    return HsmResponse::Error {
-                        code: 409,
-                        message: format!(
-                            "Requested key version {req_ver} does not match active key version {}",
-                            guard.active_key_version
-                        ),
-                    };
-                }
+            if key_version.is_some_and(|requested| requested != version) {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Requested master key version does not match ciphertext envelope"
+                        .to_string(),
+                };
             }
 
-            let version = guard.active_key_version;
-            let res = crypto::decrypt_bytes(root_key.as_ref(), ciphertext.as_ref());
+            let guard = state.read().await;
+            let Some(root_key) = guard.master_key_for_version(version) else {
+                return HsmResponse::Error {
+                    code: 404,
+                    message: format!("Master key version {version} is not loaded"),
+                };
+            };
+            let res =
+                crypto::decrypt_versioned_bytes(root_key.as_ref(), Some(version), &ciphertext);
 
             match res {
-                Ok(plaintext) => {
+                Ok((plaintext, _)) => {
                     // Boundary conversion: protocol response needs Vec<u8> for JSON serialization,
                     // while secret material remains protected by Zeroizing inside vHSM until here.
                     HsmResponse::Decrypted {
@@ -1132,10 +1313,158 @@ mod tests {
     use crate::handler::crypto;
     use crate::state::VhsmState;
     use base64::Engine;
-    use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+    use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn rotation_retains_old_key_and_decrypts_by_envelope_version() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let first = handle_request(
+            HsmRequest::GenerateCeremony {
+                threshold: 2,
+                total_shares: 3,
+            },
+            state.clone(),
+        )
+        .await;
+        let (version_one_shares, version_one) = match first {
+            HsmResponse::CeremonyGenerated { version, shares } => {
+                assert_eq!(version, 1);
+                (shares, version)
+            }
+            other => panic!("unexpected ceremony response: {other:?}"),
+        };
+
+        let old_ciphertext = match handle_request(
+            HsmRequest::Encrypt {
+                key_id: "master_key".into(),
+                key_version: None,
+                plaintext: b"wrapped by v1".to_vec(),
+            },
+            state.clone(),
+        )
+        .await
+        {
+            HsmResponse::Encrypted {
+                ciphertext,
+                key_version,
+            } => {
+                assert_eq!(key_version, version_one);
+                ciphertext
+            }
+            other => panic!("unexpected encrypt response: {other:?}"),
+        };
+
+        let new_shares = match handle_request(
+            HsmRequest::GenerateMasterKeyVersion {
+                threshold: 2,
+                total_shares: 3,
+            },
+            state.clone(),
+        )
+        .await
+        {
+            HsmResponse::MasterKeyVersionGenerated { version, shares } => {
+                assert_eq!(version, 2);
+                shares
+            }
+            other => panic!("unexpected rotation response: {other:?}"),
+        };
+
+        let new_ciphertext = match handle_request(
+            HsmRequest::Encrypt {
+                key_id: "master_key".into(),
+                key_version: None,
+                plaintext: b"wrapped by v2".to_vec(),
+            },
+            state.clone(),
+        )
+        .await
+        {
+            HsmResponse::Encrypted {
+                ciphertext,
+                key_version,
+            } => {
+                assert_eq!(key_version, 2);
+                ciphertext
+            }
+            other => panic!("unexpected encrypt response: {other:?}"),
+        };
+
+        for (ciphertext, expected_version, expected_plaintext) in [
+            (&old_ciphertext, 1, b"wrapped by v1".as_slice()),
+            (&new_ciphertext, 2, b"wrapped by v2".as_slice()),
+        ] {
+            match handle_request(
+                HsmRequest::Decrypt {
+                    key_id: "master_key".into(),
+                    key_version: Some(expected_version),
+                    ciphertext: ciphertext.clone(),
+                },
+                state.clone(),
+            )
+            .await
+            {
+                HsmResponse::Decrypted {
+                    plaintext,
+                    key_version,
+                } => {
+                    assert_eq!(key_version, expected_version);
+                    assert_eq!(plaintext, expected_plaintext);
+                }
+                other => panic!("unexpected decrypt response: {other:?}"),
+            }
+        }
+
+        let guard = state.read().await;
+        assert!(guard.retired_master_keys.contains_key(&1));
+        assert_eq!(guard.active_key_version, 2);
+        drop(guard);
+
+        let restore_state = Arc::new(RwLock::new(VhsmState::new()));
+        let load = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                active_version: 2,
+                versions: vec![
+                    MasterKeyShares {
+                        version: 1,
+                        threshold: 2,
+                        shares: version_one_shares,
+                    },
+                    MasterKeyShares {
+                        version: 2,
+                        threshold: 2,
+                        shares: new_shares,
+                    },
+                ],
+            },
+            restore_state.clone(),
+        )
+        .await;
+        assert!(matches!(load, HsmResponse::MasterKeyInitialized));
+
+        match handle_request(
+            HsmRequest::Decrypt {
+                key_id: "master_key".into(),
+                key_version: Some(1),
+                ciphertext: old_ciphertext,
+            },
+            restore_state,
+        )
+        .await
+        {
+            HsmResponse::Decrypted {
+                plaintext,
+                key_version,
+            } => {
+                assert_eq!(key_version, 1);
+                assert_eq!(plaintext, b"wrapped by v1");
+            }
+            other => panic!("unexpected restored decrypt response: {other:?}"),
+        }
+    }
 
     #[tokio::test]
     async fn encrypt_returns_active_key_version() {
@@ -1215,8 +1544,13 @@ mod tests {
                 // Now decrypt encrypted_private_key using master key and verify the keypair math
                 let guard = state.read().await;
                 let root = guard.master_key.as_ref().unwrap();
-                let decrypted = crypto::decrypt_bytes(root.as_ref(), &encrypted_private_key)
-                    .expect("decrypt should succeed");
+                let (decrypted, version) = crypto::decrypt_versioned_bytes(
+                    root.as_ref(),
+                    Some(42),
+                    &encrypted_private_key,
+                )
+                .expect("decrypt should succeed");
+                assert_eq!(version, 42);
 
                 // Reconstruct SigningKey from bytes
                 use p256::EncodedPoint;
@@ -1431,14 +1765,16 @@ mod tests {
                 // Decrypt wrapped_password using master key
                 let guard = state.read().await;
                 let root = guard.master_key.as_ref().unwrap();
-                let decrypted = crypto::decrypt_bytes(root.as_ref(), &wrapped_password)
-                    .expect("decrypt should succeed");
+                let (decrypted, version) =
+                    crypto::decrypt_versioned_bytes(root.as_ref(), Some(11), &wrapped_password)
+                        .expect("decrypt should succeed");
+                assert_eq!(version, 11);
                 let dec_vec: &Vec<u8> = decrypted.as_ref();
                 assert_eq!(dec_vec.as_slice(), pwd_bytes.as_slice());
 
                 // Nonce should be present (first 12 bytes) and non-zero
                 assert!(wrapped_password.len() > 12);
-                let nonce = &wrapped_password[..12];
+                let nonce = &wrapped_password[8..20];
                 assert!(nonce.iter().any(|b| *b != 0));
             }
             other => panic!("unexpected response: {other:?}"),

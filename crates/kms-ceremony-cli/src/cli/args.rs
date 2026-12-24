@@ -51,6 +51,23 @@ pub enum Commands {
         output_dir: PathBuf,
     },
 
+    /// Generate and activate the next master-key version without deleting prior versions
+    RotateMasterKey {
+        #[arg(
+            short,
+            long,
+            env = "CRYPTO__HSM_SOCKET_PATH",
+            default_value = "/run/vhsm/vhsm.sock"
+        )]
+        socket_path: String,
+        #[arg(short = 's', long, default_value_t = 5)]
+        shares: u8,
+        #[arg(short = 't', long, default_value_t = 3)]
+        threshold: u8,
+        #[arg(short = 'o', long, default_value = "./out")]
+        output_dir: PathBuf,
+    },
+
     /// Odblokowuje (Unseal) HSM, wczytując udziały z katalogu lub wprowadzając je interaktywnie
     Unseal {
         #[arg(

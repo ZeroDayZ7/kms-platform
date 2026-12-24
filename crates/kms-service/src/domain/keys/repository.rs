@@ -8,6 +8,8 @@ use chrono::DateTime;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::domain::crypto::EncryptedPrivateKey;
+
 pub trait KeyRepository: Send + Sync {
     //#region save_key
     fn save_key(
@@ -84,24 +86,65 @@ pub trait KeyRepository: Send + Sync {
     fn get_all_keys(
         &self,
     ) -> impl std::future::Future<Output = AppResult<Vec<KeyPairEntity>>> + Send;
+}
 
-    //#region update_encrypted_key
-    fn update_encrypted_key(
-        &self,
-        key_id: &Uuid,
-        encrypted: crate::domain::crypto::EncryptedPrivateKey,
-    ) -> impl std::future::Future<Output = AppResult<()>> + Send;
+#[derive(Debug, Clone)]
+pub struct RewrapKeyUpdate {
+    pub id: Uuid,
+    pub expected_master_key_version: i32,
+    pub expected_ciphertext: Vec<u8>,
+    pub encrypted: EncryptedPrivateKey,
+}
 
-    //#region get_keys_needing_rewrap
-    fn get_keys_needing_rewrap(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RewrapJobClaim {
+    Acquired {
+        last_key_id: Option<Uuid>,
+        processed_count: u64,
+    },
+    Completed {
+        processed_count: u64,
+    },
+    Busy,
+}
+
+pub trait RewrapRepository: Send + Sync {
+    fn claim_rewrap_job(
         &self,
-        current_master_version: i32,
-        batch_size: usize,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> impl std::future::Future<Output = AppResult<RewrapJobClaim>> + Send;
+
+    fn renew_rewrap_lease(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
+
+    fn get_rewrap_batch(
+        &self,
+        target_master_version: i32,
+        after_id: Option<Uuid>,
+        limit: usize,
     ) -> impl std::future::Future<Output = AppResult<Vec<KeyPairEntity>>> + Send;
 
-    //#region update_encrypted_keys_batch
-    fn update_encrypted_keys_batch(
+    fn commit_rewrap_batch(
         &self,
-        updates: Vec<(Uuid, crate::domain::crypto::EncryptedPrivateKey, i32)>,
+        target_master_version: i32,
+        owner: Uuid,
+        last_key_id: Uuid,
+        updates: Vec<RewrapKeyUpdate>,
     ) -> impl std::future::Future<Output = AppResult<usize>> + Send;
+
+    fn finish_or_restart_rewrap(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
+
+    fn release_rewrap_lease(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+    ) -> impl std::future::Future<Output = AppResult<()>> + Send;
 }

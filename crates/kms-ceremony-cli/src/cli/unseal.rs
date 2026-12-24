@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use dialoguer::Password;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::{IsTerminal, stdin};
 use std::path::PathBuf;
 use tokio::io::AsyncReadExt;
@@ -8,7 +8,7 @@ use zeroize::Zeroizing;
 
 use kms_core::crypto::aes::decrypt_bytes_with_password;
 use kms_core::hsm::client::send_hsm_request;
-use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 
 use crate::storage::files::{ShareFileRecord, load_share_directory};
 
@@ -18,185 +18,202 @@ pub async fn handle_unseal_hsm(
     shares_dir: PathBuf,
     share_files: Vec<PathBuf>,
 ) -> Result<()> {
-    // Jeśli nie mamy TTY, pozwól na tryb nieinteraktywny (env var lub pipe)
+    if threshold == 0 {
+        bail!("The share threshold must be greater than zero");
+    }
 
-    let mut shares_to_send: Vec<(u8, String)> = Vec::new();
-
-    if stdin().is_terminal() {
-        // Interactive TTY mode: load ShareFileRecord from provided files or from shares_dir
-        let mut records: Vec<ShareFileRecord> = Vec::new();
-
-        if !share_files.is_empty() {
-            println!("[INFO] Wczytywanie udziałów z podanych plików...");
-            for p in share_files.iter() {
-                let p = p.clone();
-                if !p.is_file() {
-                    println!("[WARN] Pomijam nieistniejący plik: {}", p.display());
-                    continue;
-                }
-                let content = tokio::fs::read_to_string(&p)
-                    .await
-                    .with_context(|| format!("Nie można odczytać pliku: {}", p.display()))?;
-                let record: ShareFileRecord = serde_json::from_str(&content)
-                    .with_context(|| format!("Niepoprawny JSON w pliku: {}", p.display()))?;
-                records.push(record);
-            }
+    let versions = if stdin().is_terminal() {
+        let records = if share_files.is_empty() {
+            load_share_directory(&shares_dir).await?
         } else {
-            println!(
-                "[INFO] Wczytywanie udziałów z katalogu: {}",
-                shares_dir.display()
-            );
-            records = load_share_directory(&shares_dir).await?;
+            let mut records = Vec::with_capacity(share_files.len());
+            for path in share_files {
+                if !path.is_file() {
+                    bail!("Share file does not exist: {}", path.display());
+                }
+                let content = tokio::fs::read_to_string(&path)
+                    .await
+                    .with_context(|| format!("Cannot read share file: {}", path.display()))?;
+                records.push(
+                    serde_json::from_str::<ShareFileRecord>(&content)
+                        .with_context(|| format!("Invalid share JSON: {}", path.display()))?,
+                );
+            }
+            records
+        };
+        recover_share_records(records).await?
+    } else {
+        let mut input = String::new();
+        if let Ok(env_shares) = std::env::var("UNSEAL_SHARES") {
+            input = env_shares;
+        } else {
+            tokio::io::stdin().read_to_string(&mut input).await?;
         }
+        parse_versioned_share_lines(&input, threshold)?
+    };
 
-        if records.len() < threshold as usize {
-            bail!(
-                "Znaleziono za mało plików udziałów: {} (wymagane: {})",
-                records.len(),
-                threshold
-            );
+    if versions.is_empty() {
+        bail!("No versioned master-key shares were supplied");
+    }
+    let active_version = versions
+        .iter()
+        .map(|entry| entry.version)
+        .max()
+        .ok_or_else(|| anyhow::anyhow!("No active master key version was selected"))?;
+    let request = HsmRequest::LoadMasterKeyring {
+        active_version,
+        versions,
+    };
+
+    match send_hsm_request(&socket_path, &request, None).await? {
+        HsmResponse::MasterKeyInitialized => {
+            println!("vHSM keyring loaded with active master-key version {active_version}.");
+            Ok(())
         }
+        HsmResponse::Error { code, message } => bail!("vHSM rejected keyring [{code}]: {message}"),
+        _ => bail!("Unexpected response while loading vHSM keyring"),
+    }
+}
 
-        // Sortowanie udziałów po indeksie Oficera
-        records.sort_by_key(|r| r.index);
+async fn recover_share_records(mut records: Vec<ShareFileRecord>) -> Result<Vec<MasterKeyShares>> {
+    if records.is_empty() {
+        bail!("No share files were found");
+    }
+    records.sort_by_key(|record| (record.master_key_version, record.index));
+    let mut groups: BTreeMap<u32, Vec<ShareFileRecord>> = BTreeMap::new();
+    for record in records {
+        if record.master_key_version == 0 || record.threshold == 0 {
+            bail!("Share metadata has an invalid version or threshold");
+        }
+        groups
+            .entry(record.master_key_version)
+            .or_default()
+            .push(record);
+    }
 
-        println!("\n[UNSEAL] Wymagana autoryzacja {} Oficerów.", threshold);
-
-        const MAX_ATTEMPTS: u8 = 3;
-        for record in records.into_iter() {
-            if shares_to_send.len() >= threshold as usize {
+    let mut recovered_versions = Vec::with_capacity(groups.len());
+    for (version, version_records) in groups {
+        let threshold = version_records
+            .first()
+            .map(|record| record.threshold)
+            .ok_or_else(|| anyhow::anyhow!("Empty share group for version {version}"))?;
+        if version_records
+            .iter()
+            .any(|record| record.threshold != threshold || record.total_shares == 0)
+        {
+            bail!("Inconsistent share metadata for master-key version {version}");
+        }
+        let mut indices = HashSet::new();
+        let mut recovered = Vec::with_capacity(threshold as usize);
+        println!("Recovering master-key version {version} from {threshold} officers.");
+        for record in version_records {
+            if !indices.insert(record.index) {
+                bail!(
+                    "Duplicate share index {} for version {version}",
+                    record.index
+                );
+            }
+            if recovered.len() == threshold as usize {
                 break;
             }
 
-            let mut success = false;
-            for attempt in 1..=MAX_ATTEMPTS {
-                let password = Password::new()
-                    .with_prompt(format!(
-                        "Podaj PIN/hasło dla Oficera nr {} (próba {}/{})",
-                        record.index, attempt, MAX_ATTEMPTS
-                    ))
-                    .allow_empty_password(false)
-                    .interact()
-                    .context("Błąd odczytu z terminala")?;
-
-                if password.trim().is_empty() {
-                    println!("Hasło nie może być puste!");
-                    continue;
-                }
-
+            for attempt in 1..=3 {
+                let password = Zeroizing::new(
+                    Password::new()
+                        .with_prompt(format!(
+                            "PIN/password for officer {} (version {version}, attempt {attempt}/3)",
+                            record.index
+                        ))
+                        .allow_empty_password(false)
+                        .interact()?,
+                );
                 match decrypt_bytes_with_password(&password, &record.container) {
-                    Ok(decrypted) => {
-                        let plaintext_z = Zeroizing::new(decrypted);
-                        let share_str = match String::from_utf8(plaintext_z.to_vec()) {
-                            Ok(s) => s,
-                            Err(_) => hex::encode(&*plaintext_z),
-                        };
-                        shares_to_send.push((record.index, share_str));
-                        println!("[OK] Odszyfrowano udział Oficera nr {}", record.index);
-                        success = true;
+                    Ok(share_bytes) => {
+                        let share_bytes = Zeroizing::new(share_bytes);
+                        let share = Zeroizing::new(
+                            String::from_utf8(share_bytes.to_vec())
+                                .context("Decrypted share is not valid UTF-8")?,
+                        );
+                        recovered.push((record.index, share.to_string()));
                         break;
                     }
-                    Err(_) => {
-                        if attempt < MAX_ATTEMPTS {
-                            println!(
-                                "Niepoprawne hasło dla Oficera nr {}. Spróbuj ponownie.",
-                                record.index
-                            );
-                        } else {
-                            println!(
-                                "Niepoprawne hasło dla Oficera nr {}. Pomijam ten plik po {} próbach.",
-                                record.index, MAX_ATTEMPTS
-                            );
-                        }
+                    Err(error) if attempt == 3 => {
+                        eprintln!("Could not decrypt officer {} share: {error}", record.index);
                     }
-                }
-            }
-
-            if !success {
-                // continue to next record; we'll check later if we have enough shares
-                continue;
-            }
-        }
-
-        if shares_to_send.len() < threshold as usize {
-            bail!(
-                "Nie udało się odszyfrować wystarczającej liczby udziałów (wymagane: {}).",
-                threshold
-            );
-        }
-    } else {
-        // Non-interactive: attempt to read shares from env var or stdin pipe
-        if !stdin().is_terminal() {
-            if let Ok(env_shares) = std::env::var("UNSEAL_SHARES") {
-                // Expected format: lines "index:share_hex" separated by newlines
-                for line in env_shares.lines() {
-                    let ln = line.trim();
-                    if ln.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = ln.find(':') {
-                        let idx = ln[..pos]
-                            .trim()
-                            .parse::<u8>()
-                            .context("Invalid share index in UNSEAL_SHARES")?;
-                        let share = ln[pos + 1..].trim().to_string();
-                        shares_to_send.push((idx, share));
-                    } else {
-                        bail!("UNSEAL_SHARES has invalid format; expected lines 'index:share'")
-                    }
-                }
-            } else {
-                // Read from stdin pipe
-                let mut stdin_buf = String::new();
-                tokio::io::stdin().read_to_string(&mut stdin_buf).await?;
-                for line in stdin_buf.lines() {
-                    let ln = line.trim();
-                    if ln.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = ln.find(':') {
-                        let idx = ln[..pos]
-                            .trim()
-                            .parse::<u8>()
-                            .context("Invalid share index from stdin")?;
-                        let share = ln[pos + 1..].trim().to_string();
-                        shares_to_send.push((idx, share));
-                    } else {
-                        bail!("Stdin input has invalid format; expected lines 'index:share'");
-                    }
+                    Err(_) => {}
                 }
             }
         }
+        if recovered.len() < threshold as usize {
+            bail!("Not enough valid shares for master-key version {version}");
+        }
+        recovered_versions.push(MasterKeyShares {
+            version,
+            threshold,
+            shares: recovered,
+        });
     }
-
-    send_init_master_key_request(socket_path, threshold, shares_to_send).await
+    Ok(recovered_versions)
 }
 
-async fn send_init_master_key_request(
-    socket_path: String,
-    threshold: u8,
-    shares: Vec<(u8, String)>,
-) -> Result<()> {
-    let mut seen_indices = HashSet::with_capacity(shares.len());
-    for (index, _) in &shares {
-        if !seen_indices.insert(index) {
-            bail!(
-                "Wykryto powielony indeks Oficera ({index})! Każdy udział musi pochodzić od innego Oficera."
-            );
+fn parse_versioned_share_lines(input: &str, threshold: u8) -> Result<Vec<MasterKeyShares>> {
+    let mut grouped: BTreeMap<u32, Vec<(u8, String)>> = BTreeMap::new();
+    for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let mut fields = line.splitn(3, ':');
+        let version = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected version:index:share"))?
+            .parse::<u32>()
+            .context("Invalid master-key version")?;
+        let index = fields
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("Expected version:index:share"))?
+            .parse::<u8>()
+            .context("Invalid share index")?;
+        let share = fields
+            .next()
+            .filter(|share| !share.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("Expected non-empty share in version:index:share"))?;
+        if version == 0 || index == 0 {
+            bail!("Master-key versions and share indices must be greater than zero");
         }
+        grouped
+            .entry(version)
+            .or_default()
+            .push((index, share.to_string()));
     }
 
-    let request = HsmRequest::InitMasterKey { threshold, shares };
+    let mut versions = Vec::with_capacity(grouped.len());
+    for (version, shares) in grouped {
+        if shares.len() < threshold as usize {
+            bail!("Not enough shares supplied for master-key version {version}");
+        }
+        let mut seen = HashSet::new();
+        for (index, _) in &shares {
+            if !seen.insert(*index) {
+                bail!("Duplicate share index {index} for version {version}");
+            }
+        }
+        versions.push(MasterKeyShares {
+            version,
+            threshold,
+            shares: shares.into_iter().take(threshold as usize).collect(),
+        });
+    }
+    Ok(versions)
+}
 
-    match send_hsm_request(&socket_path, &request, None).await {
-        Ok(HsmResponse::MasterKeyInitialized) => {
-            println!("✅ Master Key został pomyślnie odtworzony w vHSM! Daemon jest gotowy.");
-            Ok(())
-        }
-        Ok(HsmResponse::Error { code, message }) => {
-            bail!("Błąd odblokowania vHSM [{code}]: {message}")
-        }
-        Ok(_) => bail!("Nieoczekiwana odpowiedź z vHSM"),
-        Err(err) => bail!("Błąd komunikacji z vHSM: {err}"),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn noninteractive_shares_are_grouped_by_version() -> Result<()> {
+        let versions = parse_versioned_share_lines("1:1:a\n1:2:b\n3:1:c\n3:2:d\n", 2)?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 1);
+        assert_eq!(versions[1].version, 3);
+        assert!(parse_versioned_share_lines("1:1:a\n1:1:b\n", 2).is_err());
+        Ok(())
     }
 }
