@@ -1,8 +1,15 @@
 use anyhow::Context;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
+use kms_core::hsm::{
+    client::send_hsm_request,
+    protocol::{HsmRequest, HsmResponse},
+};
+use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
 use kms_service::application::use_cases::rewrap_keys::{RewrapKeysInput, rewrap_keys};
-use kms_service::bootstrap::{bootstrap_keys, wait_for_vhsm_unsealed};
+use kms_service::bootstrap::{
+    bootstrap_keys, wait_for_vhsm_keyring_loaded, wait_for_vhsm_unsealed,
+};
 use kms_service::config;
 use kms_service::domain::{
     audit::{
@@ -54,9 +61,6 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve => {
-            // 1. Sprawdzamy gotowość HSM przed podłączeniem do bazy danych i bootstrapem
-            wait_for_vhsm_unsealed(&settings.crypto.hsm_socket_path).await?;
-
             let shutdown_token = CancellationToken::new();
 
             // 2. Inicjalizacja połączenia z bazy DB / Redis
@@ -64,7 +68,17 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .context("Krytyczny błąd inicjalizacji AppState")?;
 
+            wait_for_vhsm_keyring_loaded(&settings.crypto.hsm_socket_path).await?;
+
             let startup_audit = PgAuditRepository::new(state.db.clone());
+            record_unlogged_master_key_activations(
+                &state,
+                &startup_audit,
+                &settings.crypto.hsm_socket_path,
+            )
+            .await
+            .context("Failed to persist master-key activation audit events")?;
+            wait_for_vhsm_unsealed(&settings.crypto.hsm_socket_path).await?;
             startup_audit
                 .record(AuditLog::new(
                     uuid::Uuid::now_v7(),
@@ -351,5 +365,137 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn record_unlogged_master_key_activations(
+    state: &AppState,
+    audit_repo: &PgAuditRepository,
+    hsm_socket_path: &str,
+) -> anyhow::Result<()> {
+    let manifest_path = std::env::var("KMS_KEYRING_MANIFEST_PATH")
+        .unwrap_or_else(|_| "./out/shares/keyring.json".to_string());
+    let bytes = tokio::fs::read(&manifest_path)
+        .await
+        .with_context(|| format!("Cannot read active keyring manifest at {manifest_path}"))?;
+    let manifest: KeyringManifest =
+        serde_json::from_slice(&bytes).context("Keyring manifest is invalid JSON")?;
+    match send_hsm_request(
+        hsm_socket_path,
+        &HsmRequest::VerifyCurrentKeyringManifest {
+            manifest: manifest.clone(),
+        },
+        None,
+    )
+    .await
+    .context("Could not verify keyring manifest with vHSM")?
+    {
+        HsmResponse::KeyringManifestVerified => {}
+        HsmResponse::Error { code, message } => {
+            anyhow::bail!("vHSM rejected startup audit manifest [{code}]: {message}");
+        }
+        _ => anyhow::bail!("Unexpected vHSM response while verifying audit manifest"),
+    }
+    let active_version = manifest
+        .active_version
+        .ok_or_else(|| anyhow::anyhow!("Keyring manifest has no explicitly Active version"))?;
+    if manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status == MasterKeyStatus::Active)
+        .count()
+        != 1
+        || !manifest.versions.iter().any(|entry| {
+            entry.key_version == active_version && entry.key_status == MasterKeyStatus::Active
+        })
+    {
+        anyhow::bail!("Keyring manifest active version/status is inconsistent");
+    }
+
+    let recorded_activation_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT operation_id FROM audit_logs WHERE action = 'MasterKeyActivated' AND operation_id IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    .context("Failed to read previously recorded master-key activations")?;
+    let manifest_ceremony_ids: std::collections::HashSet<String> = manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status != MasterKeyStatus::Pending)
+        .map(|entry| entry.ceremony_id.to_string())
+        .collect();
+    if recorded_activation_ids
+        .iter()
+        .any(|operation_id| !manifest_ceremony_ids.contains(operation_id))
+    {
+        anyhow::bail!(
+            "Keyring manifest is stale or incomplete relative to the durable activation audit history"
+        );
+    }
+
+    for version in manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status != MasterKeyStatus::Pending)
+    {
+        let operation_id = version.ceremony_id.to_string();
+        let already_recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE operation_id = $1 AND action = 'MasterKeyActivated')",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.db)
+        .await
+        .context("Failed to check activation audit history")?;
+        if already_recorded {
+            continue;
+        }
+
+        let metadata = serde_json::json!({
+            "keyring_id": manifest.keyring_id,
+            "manifest_generation": manifest.generation,
+            "key_version": version.key_version,
+            "algorithm_id": version.algorithm_id,
+            "key_purpose": version.key_purpose,
+            "wrapped_key_format": version.wrapped_key_format,
+            "status": format!("{:?}", version.key_status),
+        })
+        .to_string();
+        audit_repo
+            .record(AuditLog::new(
+                uuid::Uuid::now_v7(),
+                ServiceId("kms-ceremony-cli".to_string()),
+                ServiceId("keyring".to_string()),
+                AuditAction::MasterKeyActivated,
+                KeyAlgorithm::AES256GCM,
+                AuditStatus::Success,
+                None,
+                Some(operation_id.clone()),
+                Some(operation_id),
+                Some(version.key_version.to_string()),
+                Some(metadata),
+                Utc::now(),
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to record activation of master-key version {}",
+                    version.key_version
+                )
+            })?;
+    }
+    match send_hsm_request(
+        hsm_socket_path,
+        &HsmRequest::AuthorizeKeyringOperations { manifest },
+        None,
+    )
+    .await
+    .context("Could not authorize the audited keyring for cryptographic operations")?
+    {
+        HsmResponse::KeyringOperationsAuthorized => {}
+        HsmResponse::Error { code, message } => {
+            anyhow::bail!("vHSM refused to authorize audited keyring [{code}]: {message}");
+        }
+        _ => anyhow::bail!("Unexpected vHSM response while authorizing keyring operations"),
+    }
     Ok(())
 }

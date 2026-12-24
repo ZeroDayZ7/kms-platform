@@ -22,6 +22,7 @@ services:
       - DATABASE__PASSWORD_FILE=/run/secrets/kms_app_db_pass
       - KMS_GRPC_SOCKET=/run/kms/kms.sock
       - KMS_CA_TAG=root
+      - KMS_KEYRING_MANIFEST_PATH=/app/out/shares/keyring.json
     env_file:
       - .env.dev
     secrets:

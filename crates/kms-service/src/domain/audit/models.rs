@@ -28,6 +28,7 @@ pub enum AuditAction {
     SystemStarted,
     SystemShutdown,
     MasterKeyGenerated,
+    MasterKeyActivated,
     MasterKeyUnsealed,
     MasterKeySealed,
     MasterKeyOperationFailed,

@@ -12,6 +12,7 @@ use kms_db::repositories::{AuditInsert, AuditQueries};
 #[derive(Deserialize, Serialize)]
 pub struct CeremonyRequest {
     pub operation: String,
+    pub ceremony_id: Option<Uuid>,
     // For CA init
     pub ca_tag: Option<String>,
     pub algorithm: Option<String>,
@@ -31,7 +32,14 @@ pub async fn register_ceremony_handler(
     Json(payload): Json<CeremonyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     // Only generic ceremony handling belongs here. CA init is handled in handlers/ca.rs use case.
-    let ceremony_id = Uuid::new_v4();
+    let ceremony_id = payload.ceremony_id.unwrap_or_else(Uuid::now_v7);
+    let event_status = payload.status.as_deref().unwrap_or("RECORDED");
+    if !matches!(event_status, "RECORDED" | "SUCCESS" | "FAILURE") {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid ceremony event status".into(),
+        ));
+    }
     let manifest = serde_json::to_vec(&payload)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid payload: {}", e)))?;
 
@@ -51,6 +59,28 @@ pub async fn register_ceremony_handler(
                 format!("lock audit chain: {}", e),
             )
         })?;
+
+    let already_recorded: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE operation_id = $1 AND action = $2)",
+    )
+    .bind(ceremony_id.to_string())
+    .bind(&payload.operation)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("audit dedupe lookup: {e}"),
+        )
+    })?;
+    if already_recorded {
+        tx.commit()
+            .await
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tx commit: {e}")))?;
+        return Ok(Json(
+            serde_json::json!({"ceremony_id": ceremony_id, "already_recorded": true}),
+        ));
+    }
 
     let prev_hash = AuditQueries::latest_hash_tx(&mut tx)
         .await
@@ -82,7 +112,7 @@ pub async fn register_ceremony_handler(
         target_service: "ceremony",
         action: &payload.operation,
         algorithm: algorithm_name,
-        status: "RECORDED",
+        status: event_status,
         reason: None,
         prev_hash: &prev_hash,
         timestamp: &now,
@@ -99,7 +129,7 @@ pub async fn register_ceremony_handler(
         target_service: "ceremony".to_string(),
         action: payload.operation.clone(),
         algorithm: algorithm_name.to_string(),
-        status: "RECORDED".to_string(),
+        status: event_status.to_string(),
         reason: None,
         prev_hash: prev_hash.clone(),
         hash,

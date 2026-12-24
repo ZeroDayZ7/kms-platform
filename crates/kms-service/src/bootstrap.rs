@@ -58,6 +58,33 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
     }
 }
 
+/// Waits until vHSM has reconstructed a complete manifest-listed keyring. The keyring can
+/// remain non-operational until KMS validates and records its activation audit checkpoint.
+pub async fn wait_for_vhsm_keyring_loaded(socket_path: &str) -> anyhow::Result<()> {
+    loop {
+        match send_hsm_request(socket_path, &HsmRequest::Status, None).await {
+            Ok(HsmResponse::StatusInfo {
+                keyring_loaded: true,
+                ..
+            }) => return Ok(()),
+            Ok(HsmResponse::Error { code, message }) => {
+                warn!(
+                    code,
+                    message, "vHSM is awaiting a complete keyring; waiting for unseal"
+                );
+            }
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "vHSM is unavailable while waiting for keyring restoration"
+                );
+            }
+            _ => warn!("vHSM has not restored a complete keyring yet"),
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
 pub async fn bootstrap_keys<R>(
     acl_settings: &AclSettings,
     key_repo: Arc<R>,

@@ -250,6 +250,7 @@ async fn shutdown_signal(timeout: u64, shutdown_token: CancellationToken) {
     tokio::select! {
         _ = ctrl_c => info!("🛑 Ctrl+C received"),
         _ = terminate => info!("🛑 SIGTERM received"),
+        _ = shutdown_token.cancelled() => info!("🛑 Shutdown token received"),
     }
 
     shutdown_token.cancel();

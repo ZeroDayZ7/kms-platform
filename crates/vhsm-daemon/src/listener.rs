@@ -95,7 +95,7 @@ pub async fn run_unix_listener(
                     }
 
                     // 3. Odczyt treści żądania z timeoutem
-                    let mut payload = vec![0u8; len];
+                    let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
                     if tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut payload))
                         .await
                         .is_err()
@@ -115,7 +115,7 @@ pub async fn run_unix_listener(
 
                     // 5. Bezpieczna serializacja odpowiedzi
                     let res_payload = match serde_json::to_vec(&response) {
-                        Ok(payload) => payload,
+                        Ok(payload) => zeroize::Zeroizing::new(payload),
                         Err(err) => {
                             tracing::error!("Nie udało się serializować odpowiedzi HSM: {}", err);
                             return;
@@ -133,7 +133,8 @@ pub async fn run_unix_listener(
 
                     // 7. Przygotowanie i wysłanie ramki odpowiedzi
                     let frame_len = res_payload.len() as u32;
-                    let mut frame = Vec::with_capacity(4 + res_payload.len());
+                    let mut frame =
+                        zeroize::Zeroizing::new(Vec::with_capacity(4 + res_payload.len()));
                     frame.extend_from_slice(&frame_len.to_be_bytes());
                     frame.extend_from_slice(&res_payload);
 

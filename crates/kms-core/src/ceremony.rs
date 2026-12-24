@@ -17,6 +17,7 @@ pub struct CeremonyManifest {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShareFileRecord {
     pub master_key_version: u32,
+    pub ceremony_id: uuid::Uuid,
     pub index: u8,
     pub threshold: u8,
     pub total_shares: u8,

@@ -17,7 +17,13 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 #[cfg(any(unix, test))]
-use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use crate::state::{PendingMasterKey, PreparedMasterKeyring};
+#[cfg(any(unix, test))]
+use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
+#[cfg(any(unix, test))]
+use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus, MasterKeyVersionMetadata};
+#[cfg(any(unix, test))]
+use subtle::ConstantTimeEq;
 #[cfg(any(unix, test))]
 use zeroize::Zeroizing;
 
@@ -107,15 +113,22 @@ mod local_crypto {
         pub fn encrypt_versioned_bytes(
             key: &[u8],
             key_version: u32,
+            key_id: &str,
             plaintext: &[u8],
         ) -> Result<Vec<u8>, String> {
-            if key_version == 0 {
-                return Err("Master key version must be greater than zero".to_string());
+            if key_version == 0 || key_id.is_empty() || key_id.len() > u16::MAX as usize {
+                return Err("Master key version and key identifier must be valid".to_string());
             }
             let cipher = Aes256Gcm::new_from_slice(key)
                 .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-            let mut aad = b"VKMS".to_vec();
-            aad.extend_from_slice(&key_version.to_be_bytes());
+            let mut header = b"VKMS".to_vec();
+            header.push(2);
+            header.extend_from_slice(&key_version.to_be_bytes());
+            header.push(1);
+            header.extend_from_slice(&(key_id.len() as u16).to_be_bytes());
+            header.extend_from_slice(key_id.as_bytes());
+            let mut aad = header.clone();
+            aad.extend_from_slice(b"kms-wrapped-key");
             let mut nonce_bytes = Zeroizing::new([0u8; 12]);
             OsRng.fill_bytes(nonce_bytes.as_mut());
             let nonce = Nonce::from_slice(nonce_bytes.as_ref());
@@ -128,7 +141,7 @@ mod local_crypto {
                     },
                 )
                 .map_err(|err| format!("Encryption failed: {err}"))?;
-            let mut payload = aad;
+            let mut payload = header;
             payload.extend_from_slice(nonce_bytes.as_ref());
             payload.extend_from_slice(&ciphertext);
             Ok(payload)
@@ -137,22 +150,36 @@ mod local_crypto {
         pub fn decrypt_versioned_bytes(
             key: &[u8],
             expected_version: Option<u32>,
+            expected_key_id: &str,
             payload: &[u8],
         ) -> Result<(Zeroizing<Vec<u8>>, u32), String> {
-            if payload.len() < 36 || &payload[..4] != b"VKMS" {
+            if payload.len() < 40 || &payload[..4] != b"VKMS" || payload[4] != 2 || payload[9] != 1
+            {
                 return Err("Invalid versioned ciphertext envelope".to_string());
             }
             let version = u32::from_be_bytes(
-                payload[4..8]
+                payload[5..9]
                     .try_into()
                     .map_err(|_| "Invalid master key version header".to_string())?,
             );
             if version == 0 || expected_version.is_some_and(|expected| expected != version) {
                 return Err("Ciphertext master key version mismatch".to_string());
             }
+            let key_id_len = u16::from_be_bytes([payload[10], payload[11]]) as usize;
+            let header_len = 12 + key_id_len;
+            if key_id_len == 0 || payload.len() < header_len + 28 {
+                return Err("Invalid ciphertext key identifier length".to_string());
+            }
+            let key_id = std::str::from_utf8(&payload[12..header_len])
+                .map_err(|_| "Ciphertext key identifier is not valid UTF-8".to_string())?;
+            if key_id != expected_key_id {
+                return Err("Ciphertext key identifier mismatch".to_string());
+            }
             let cipher = Aes256Gcm::new_from_slice(key)
                 .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-            let (aad, rest) = payload.split_at(8);
+            let (header, rest) = payload.split_at(header_len);
+            let mut aad = header.to_vec();
+            aad.extend_from_slice(b"kms-wrapped-key");
             let (nonce_bytes, ciphertext) = rest.split_at(12);
             let nonce = Nonce::from_slice(nonce_bytes);
             let plaintext = cipher
@@ -160,7 +187,7 @@ mod local_crypto {
                     nonce,
                     aes_gcm::aead::Payload {
                         msg: ciphertext,
-                        aad,
+                        aad: &aad,
                     },
                 )
                 .map_err(|err| format!("Decryption failed: {err}"))?;
@@ -168,16 +195,21 @@ mod local_crypto {
         }
 
         pub fn version_from_envelope(payload: &[u8]) -> Result<u32, String> {
-            if payload.len() < 8 || &payload[..4] != b"VKMS" {
+            if payload.len() < 12 || &payload[..4] != b"VKMS" || payload[4] != 2 || payload[9] != 1
+            {
                 return Err("Invalid versioned ciphertext envelope".to_string());
             }
             let version = u32::from_be_bytes(
-                payload[4..8]
+                payload[5..9]
                     .try_into()
                     .map_err(|_| "Invalid master key version header".to_string())?,
             );
             if version == 0 {
                 return Err("Master key version must be greater than zero".to_string());
+            }
+            let key_id_len = u16::from_be_bytes([payload[10], payload[11]]) as usize;
+            if key_id_len == 0 || payload.len() < 12 + key_id_len + 28 {
+                return Err("Invalid ciphertext key identifier length".to_string());
             }
             Ok(version)
         }
@@ -486,7 +518,267 @@ fn build_and_sign_certificate(
 }
 
 #[cfg(any(unix, test))]
+fn reconstruct_manifest_keyring(
+    manifest: &KeyringManifest,
+    versions: &[MasterKeyShares],
+) -> Result<
+    (
+        Option<(u32, Zeroizing<Vec<u8>>)>,
+        std::collections::BTreeMap<u32, Zeroizing<Vec<u8>>>,
+        std::collections::BTreeMap<u32, PendingMasterKey>,
+    ),
+    String,
+> {
+    use std::collections::{BTreeMap, HashSet};
+
+    if manifest.format_version != 1 || manifest.keyring_id.is_nil() || manifest.generation == 0 {
+        return Err("Invalid or unsupported keyring manifest header".into());
+    }
+    if versions.len() != manifest.versions.len() || versions.is_empty() {
+        return Err("Supplied key versions do not match the manifest".into());
+    }
+
+    let mut metadata_by_version = BTreeMap::new();
+    let mut active_count = 0usize;
+    for metadata in &manifest.versions {
+        if metadata.key_version == 0
+            || metadata.key_version > i32::MAX as u32
+            || metadata.ceremony_id.is_nil()
+            || metadata.threshold < 2
+            || metadata.total_shares < metadata.threshold
+            || metadata.algorithm_id != "AES-256-GCM"
+            || metadata.key_purpose != "master_key"
+            || metadata.wrapped_key_format != "VKMS-v2"
+            || metadata.parameters.get("key_bits").map(String::as_str) != Some("256")
+            || metadata.parameters.get("nonce_bits").map(String::as_str) != Some("96")
+            || metadata.parameters.get("tag_bits").map(String::as_str) != Some("128")
+        {
+            return Err(format!(
+                "Invalid metadata for master key version {}",
+                metadata.key_version
+            ));
+        }
+        if metadata.key_status == MasterKeyStatus::Active {
+            active_count += 1;
+        }
+        if metadata_by_version
+            .insert(metadata.key_version, metadata)
+            .is_some()
+        {
+            return Err(format!(
+                "Duplicate manifest version {}",
+                metadata.key_version
+            ));
+        }
+    }
+    match manifest.active_version {
+        Some(version)
+            if active_count == 1
+                && metadata_by_version
+                    .get(&version)
+                    .is_some_and(|metadata| metadata.key_status == MasterKeyStatus::Active) => {}
+        None if active_count == 0
+            && metadata_by_version
+                .values()
+                .all(|metadata| metadata.key_status == MasterKeyStatus::Pending) => {}
+        _ => return Err("Manifest active version and per-version status disagree".into()),
+    }
+    if manifest
+        .versions
+        .windows(2)
+        .any(|pair| pair[0].key_version >= pair[1].key_version)
+    {
+        return Err("Manifest key versions must be strictly increasing".into());
+    }
+
+    let mut keys = BTreeMap::new();
+    for entry in versions {
+        let Some(metadata) = metadata_by_version.get(&entry.version) else {
+            return Err(format!("Unexpected master key version {}", entry.version));
+        };
+        if entry.threshold != metadata.threshold
+            || entry.total_shares != metadata.total_shares
+            || entry.shares.len() < metadata.threshold as usize
+            || entry.shares.len() > metadata.total_shares as usize
+        {
+            return Err(format!(
+                "Share threshold/count mismatch for version {}",
+                entry.version
+            ));
+        }
+        let mut indices = HashSet::new();
+        if entry.shares.iter().any(|(index, _)| {
+            *index == 0 || *index > metadata.total_shares || !indices.insert(*index)
+        }) {
+            return Err(format!(
+                "Invalid or duplicate share index for version {}",
+                entry.version
+            ));
+        }
+        let key = crypto::reconstruct_master_key(&entry.shares)?;
+        if keys.insert(entry.version, key).is_some() {
+            return Err(format!(
+                "Duplicate supplied master key version {}",
+                entry.version
+            ));
+        }
+    }
+
+    let integrity = manifest
+        .integrity
+        .as_ref()
+        .ok_or_else(|| "Keyring manifest has no integrity proof".to_string())?;
+    let signer = keys
+        .get(&integrity.signer_key_version)
+        .ok_or_else(|| "Manifest signer version is missing from the keyring".to_string())?;
+    manifest.verify(signer.as_slice(), integrity.signer_key_version)?;
+
+    let mut active = None;
+    let mut retired = BTreeMap::new();
+    let mut pending = BTreeMap::new();
+    for (version, key) in keys {
+        let metadata = metadata_by_version[&version];
+        match metadata.key_status {
+            MasterKeyStatus::Active => active = Some((version, key)),
+            MasterKeyStatus::Retired => {
+                retired.insert(version, key);
+            }
+            MasterKeyStatus::Pending => {
+                pending.insert(
+                    version,
+                    PendingMasterKey {
+                        key,
+                        ceremony_id: metadata.ceremony_id,
+                        threshold: metadata.threshold,
+                        total_shares: metadata.total_shares,
+                        verified: true,
+                    },
+                );
+            }
+        }
+    }
+    Ok((active, retired, pending))
+}
+
+#[cfg(any(unix, test))]
+fn validate_manifest_transition(
+    current: Option<&KeyringManifest>,
+    next: &KeyringManifest,
+    signer_version: u32,
+    pending_keys: &std::collections::BTreeMap<u32, PendingMasterKey>,
+) -> Result<(), String> {
+    let Some(signer) = pending_keys.get(&signer_version) else {
+        return Err("Only a pending key can authenticate a ceremony manifest".into());
+    };
+    if !signer.verified {
+        return Err("Pending shares must be verified before manifest authentication".into());
+    }
+    let signed_entry = next
+        .versions
+        .iter()
+        .find(|metadata| metadata.key_version == signer_version)
+        .ok_or_else(|| "Manifest does not include the signing key version".to_string())?;
+    if signed_entry.ceremony_id != signer.ceremony_id
+        || signed_entry.threshold != signer.threshold
+        || signed_entry.total_shares != signer.total_shares
+    {
+        return Err("Manifest pending-key metadata does not match the ceremony".into());
+    }
+
+    match current {
+        None => {
+            if next.generation != 1
+                || next.active_version.is_some()
+                || next.versions.len() != 1
+                || signed_entry.key_status != MasterKeyStatus::Pending
+            {
+                return Err("Initial ceremony manifest must contain only one Pending key".into());
+            }
+        }
+        Some(current) => {
+            if next.keyring_id != current.keyring_id || next.generation != current.generation + 1 {
+                return Err("Keyring identity or manifest generation is invalid".into());
+            }
+            let is_activation = signed_entry.key_status == MasterKeyStatus::Active;
+            if is_activation && next.active_version != Some(signer_version) {
+                return Err("Activation manifest does not select the pending key".into());
+            }
+            if !is_activation && next.active_version != current.active_version {
+                return Err("Pending manifest cannot change the active key version".into());
+            }
+            if next.versions.len() != current.versions.len() + usize::from(!is_activation) {
+                return Err(
+                    "Manifest transition dropped or added an unexpected key version".into(),
+                );
+            }
+            for old in &current.versions {
+                let updated = next
+                    .versions
+                    .iter()
+                    .find(|entry| entry.key_version == old.key_version)
+                    .ok_or_else(|| {
+                        format!("Manifest dropped required key version {}", old.key_version)
+                    })?;
+                let mut expected = old.clone();
+                if is_activation && old.key_version == signer_version {
+                    expected.key_status = MasterKeyStatus::Active;
+                } else if is_activation && current.active_version == Some(old.key_version) {
+                    expected.key_status = MasterKeyStatus::Retired;
+                }
+                if *updated != expected {
+                    return Err(format!(
+                        "Unexpected metadata change for key version {}",
+                        old.key_version
+                    ));
+                }
+            }
+            if is_activation {
+                if next
+                    .versions
+                    .iter()
+                    .any(|entry| entry.key_status == MasterKeyStatus::Pending)
+                {
+                    return Err("Another pending ceremony prevents activation".into());
+                }
+            } else if signed_entry.key_status != MasterKeyStatus::Pending
+                || !current
+                    .versions
+                    .iter()
+                    .all(|old| next.versions.iter().any(|entry| entry == old))
+            {
+                return Err("Pending manifest must preserve the existing keyring".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(unix, test))]
 pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) -> HsmResponse {
+    let is_pre_authorization_request = matches!(
+        &request,
+        HsmRequest::Ping
+            | HsmRequest::Status
+            | HsmRequest::GenerateCeremony { .. }
+            | HsmRequest::LoadMasterKeyring { .. }
+            | HsmRequest::VerifyPendingMasterKeyShares { .. }
+            | HsmRequest::AuthenticateKeyringManifest { .. }
+            | HsmRequest::CommitPendingMasterKeyManifest { .. }
+            | HsmRequest::CancelUncommittedPendingMasterKey { .. }
+            | HsmRequest::ActivateMasterKeyVersion { .. }
+            | HsmRequest::FinalizeMasterKeyActivation { .. }
+            | HsmRequest::CancelPreparedMasterKeyActivation { .. }
+            | HsmRequest::VerifyCurrentKeyringManifest { .. }
+            | HsmRequest::AuthorizeKeyringOperations { .. }
+            | HsmRequest::GenerateMasterKeyVersion { .. }
+    );
+    if !is_pre_authorization_request && !state.read().await.initialized {
+        return HsmResponse::Error {
+            code: 403,
+            message: "vHSM keyring is not authorized for cryptographic operations".into(),
+        };
+    }
+
     match request {
         HsmRequest::Ping => HsmResponse::Pong,
 
@@ -495,6 +787,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
 
             HsmResponse::StatusInfo {
                 initialized: guard.initialized,
+                keyring_loaded: guard.master_key.is_some(),
                 active_key_version: guard.active_key_version,
             }
         }
@@ -505,11 +798,10 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
         } => {
             let guard = state.read().await;
 
-            if guard.initialized {
+            if guard.initialized || !guard.pending_master_keys.is_empty() {
                 return HsmResponse::Error {
                     code: 400,
-                    message: "vHSM is already initialized. Reset required to re-run ceremony."
-                        .to_string(),
+                    message: "A keyring or pending ceremony already exists.".to_string(),
                 };
             }
 
@@ -519,22 +811,32 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 Ok((raw_master_key, shares)) => {
                     let mut guard = state.write().await;
 
-                    if guard.initialized {
+                    if guard.initialized || !guard.pending_master_keys.is_empty() {
                         return HsmResponse::Error {
                             code: 409,
-                            message: "vHSM keyring is already initialized".to_string(),
+                            message: "A keyring or pending ceremony already exists".to_string(),
                         };
                     }
-
-                    guard.master_key = Some(raw_master_key);
-                    guard.initialized = true;
-                    guard.active_key_version = 1;
-                    guard.cancel_unseal_timer();
-
-                    // LOGI DIAGNOSTYCZNE
-                    tracing::info!("vHSM wygenerował wewnątrz nowy Master Key i podzielił go SSS.");
-
-                    HsmResponse::CeremonyGenerated { version: 1, shares }
+                    let ceremony_id = uuid::Uuid::now_v7();
+                    guard.pending_master_keys.insert(
+                        1,
+                        PendingMasterKey {
+                            key: raw_master_key,
+                            ceremony_id,
+                            threshold,
+                            total_shares,
+                            verified: false,
+                        },
+                    );
+                    HsmResponse::PendingMasterKeyGenerated {
+                        ceremony_id,
+                        shares: MasterKeyShares {
+                            version: 1,
+                            threshold,
+                            total_shares,
+                            shares,
+                        },
+                    }
                 }
 
                 Err(msg) => HsmResponse::Error {
@@ -544,65 +846,12 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             }
         }
 
-        HsmRequest::LoadMasterKeyring {
-            active_version,
-            versions,
-        } => {
-            if active_version == 0 || versions.is_empty() {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "A non-empty keyring and active version are required".to_string(),
+        HsmRequest::LoadMasterKeyring { manifest, versions } => {
+            let (active, retired, pending) =
+                match reconstruct_manifest_keyring(&manifest, &versions) {
+                    Ok(recovered) => recovered,
+                    Err(message) => return HsmResponse::Error { code: 422, message },
                 };
-            }
-            let mut keyring = std::collections::BTreeMap::new();
-            for entry in versions {
-                if entry.version == 0 || entry.threshold == 0 {
-                    return HsmResponse::Error {
-                        code: 400,
-                        message: "Master key versions and thresholds must be positive".to_string(),
-                    };
-                }
-                if entry.shares.len() < entry.threshold as usize {
-                    return HsmResponse::Error {
-                        code: 422,
-                        message: format!(
-                            "Insufficient shares for master key version {}",
-                            entry.version
-                        ),
-                    };
-                }
-                let recovered = match crypto::reconstruct_master_key(&entry.shares) {
-                    Ok(key) => key,
-                    Err(msg) => {
-                        return HsmResponse::Error {
-                            code: 422,
-                            message: msg,
-                        };
-                    }
-                };
-                if keyring.insert(entry.version, recovered).is_some() {
-                    return HsmResponse::Error {
-                        code: 400,
-                        message: format!("Duplicate master key version {}", entry.version),
-                    };
-                }
-            }
-            if keyring
-                .keys()
-                .next_back()
-                .is_some_and(|version| *version != active_version)
-            {
-                return HsmResponse::Error {
-                    code: 409,
-                    message: "The active master key must be the highest loaded version".to_string(),
-                };
-            }
-            let Some(active_key) = keyring.remove(&active_version) else {
-                return HsmResponse::Error {
-                    code: 422,
-                    message: "Active master key version is not present in the keyring".to_string(),
-                };
-            };
             let mut guard = state.write().await;
             if guard.initialized {
                 return HsmResponse::Error {
@@ -610,12 +859,180 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                     message: "vHSM keyring is already initialized".to_string(),
                 };
             }
-            guard.master_key = Some(active_key);
-            guard.retired_master_keys = keyring;
-            guard.active_key_version = active_version;
-            guard.initialized = true;
+            guard.master_key = active.map(|(_, key)| key);
+            guard.retired_master_keys = retired;
+            guard.pending_master_keys = pending;
+            guard.active_key_version = manifest.active_version.unwrap_or(0);
+            guard.initialized = false;
+            guard.keyring_manifest = Some(manifest);
             guard.cancel_unseal_timer();
             HsmResponse::MasterKeyInitialized
+        }
+
+        HsmRequest::VerifyPendingMasterKeyShares {
+            ceremony_id,
+            shares,
+        } => {
+            let version = shares.version;
+            let threshold = shares.threshold;
+            let total_shares = shares.total_shares;
+            let guard = state.read().await;
+            let Some(pending) = guard.pending_master_keys.get(&version) else {
+                return HsmResponse::Error {
+                    code: 404,
+                    message: format!("Pending master key version {version} was not found"),
+                };
+            };
+            if pending.ceremony_id != ceremony_id
+                || pending.threshold != threshold
+                || pending.total_shares != total_shares
+                || shares.shares.len() < threshold as usize
+                || shares.shares.len() > total_shares as usize
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Pending ceremony metadata or share count does not match".into(),
+                };
+            }
+            let expected = pending.key.clone();
+            drop(guard);
+            let reconstructed = match crypto::reconstruct_master_key(&shares.shares) {
+                Ok(key) => key,
+                Err(message) => return HsmResponse::Error { code: 422, message },
+            };
+            if expected
+                .as_slice()
+                .ct_eq(reconstructed.as_slice())
+                .unwrap_u8()
+                != 1
+            {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Persisted shares do not reconstruct the pending master key".into(),
+                };
+            }
+            let mut guard = state.write().await;
+            let Some(pending) = guard.pending_master_keys.get_mut(&version) else {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Pending ceremony changed during share verification".into(),
+                };
+            };
+            if pending.ceremony_id != ceremony_id {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Pending ceremony changed during share verification".into(),
+                };
+            }
+            pending.verified = true;
+            HsmResponse::PendingMasterKeyVerified
+        }
+
+        HsmRequest::AuthenticateKeyringManifest {
+            mut manifest,
+            signer_key_version,
+        } => {
+            let guard = state.read().await;
+            let Some(signer) = guard.pending_master_keys.get(&signer_key_version) else {
+                return HsmResponse::Error {
+                    code: 404,
+                    message: format!(
+                        "Manifest signing key version {signer_key_version} is unavailable"
+                    ),
+                };
+            };
+            if manifest.format_version != 1 || manifest.versions.is_empty() {
+                return HsmResponse::Error {
+                    code: 400,
+                    message: "Unsupported or empty keyring manifest".into(),
+                };
+            }
+            if let Err(message) = validate_manifest_transition(
+                guard.keyring_manifest.as_ref(),
+                &manifest,
+                signer_key_version,
+                &guard.pending_master_keys,
+            ) {
+                return HsmResponse::Error { code: 409, message };
+            }
+            if let Err(message) = manifest.sign(signer.key.as_slice(), signer_key_version) {
+                return HsmResponse::Error { code: 422, message };
+            }
+            HsmResponse::KeyringManifestAuthenticated { manifest }
+        }
+
+        HsmRequest::CommitPendingMasterKeyManifest { manifest } => {
+            let Some(integrity) = manifest.integrity.as_ref() else {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Pending manifest has no integrity proof".into(),
+                };
+            };
+            let signer_version = integrity.signer_key_version;
+            let mut guard = state.write().await;
+            let Some(signer) = guard.pending_master_keys.get(&signer_version) else {
+                return HsmResponse::Error {
+                    code: 404,
+                    message: "Manifest signer is not a pending master key".into(),
+                };
+            };
+            if !signer.verified
+                || manifest
+                    .versions
+                    .iter()
+                    .find(|entry| entry.key_version == signer_version)
+                    .is_none_or(|entry| entry.key_status != MasterKeyStatus::Pending)
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Only a verified Pending ceremony manifest can be committed".into(),
+                };
+            }
+            if let Err(message) = manifest.verify(signer.key.as_slice(), signer_version) {
+                return HsmResponse::Error { code: 422, message };
+            }
+            if guard.keyring_manifest.as_ref() != Some(&manifest)
+                && let Err(message) = validate_manifest_transition(
+                    guard.keyring_manifest.as_ref(),
+                    &manifest,
+                    signer_version,
+                    &guard.pending_master_keys,
+                )
+            {
+                return HsmResponse::Error { code: 409, message };
+            }
+            guard.keyring_manifest = Some(manifest);
+            HsmResponse::PendingMasterKeyManifestCommitted
+        }
+
+        HsmRequest::CancelUncommittedPendingMasterKey {
+            version,
+            ceremony_id,
+        } => {
+            let mut guard = state.write().await;
+            if guard.keyring_manifest.as_ref().is_some_and(|manifest| {
+                manifest
+                    .versions
+                    .iter()
+                    .any(|entry| entry.key_version == version)
+            }) {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "A key version in the durable keyring manifest cannot be cancelled"
+                        .into(),
+                };
+            }
+            match guard.pending_master_keys.get(&version) {
+                Some(pending) if pending.ceremony_id == ceremony_id => {
+                    guard.pending_master_keys.remove(&version);
+                    HsmResponse::PendingMasterKeyCeremonyCancelled
+                }
+                None => HsmResponse::PendingMasterKeyCeremonyCancelled,
+                Some(_) => HsmResponse::Error {
+                    code: 409,
+                    message: "Cancellation ceremony ID does not match pending key".into(),
+                },
+            }
         }
 
         HsmRequest::GenerateMasterKeyVersion {
@@ -640,23 +1057,222 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                     message: "vHSM must be unsealed before master key rotation".to_string(),
                 };
             }
-            let Some(version) = guard.active_key_version.checked_add(1) else {
+            let Some(version) = guard
+                .active_key_version
+                .checked_add(1)
+                .filter(|version| *version <= i32::MAX as u32)
+            else {
                 return HsmResponse::Error {
                     code: 500,
                     message: "Master key version counter exhausted".to_string(),
                 };
             };
-            let Some(old_active) = guard.master_key.take() else {
+            if !guard.pending_master_keys.is_empty() {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "A pending master-key ceremony must be resolved first".into(),
+                };
+            }
+            if guard.master_key.is_none() {
                 return HsmResponse::Error {
                     code: 500,
                     message: "Initialized vHSM has no active master key".to_string(),
                 };
+            }
+            let ceremony_id = uuid::Uuid::now_v7();
+            guard.pending_master_keys.insert(
+                version,
+                PendingMasterKey {
+                    key: new_key,
+                    ceremony_id,
+                    threshold,
+                    total_shares,
+                    verified: false,
+                },
+            );
+            HsmResponse::PendingMasterKeyGenerated {
+                ceremony_id,
+                shares: MasterKeyShares {
+                    version,
+                    threshold,
+                    total_shares,
+                    shares,
+                },
+            }
+        }
+
+        HsmRequest::ActivateMasterKeyVersion { manifest, versions } => {
+            let (active, retired, pending) =
+                match reconstruct_manifest_keyring(&manifest, &versions) {
+                    Ok(recovered) => recovered,
+                    Err(message) => return HsmResponse::Error { code: 422, message },
+                };
+            let Some(active_version) = manifest.active_version else {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Activation manifest must identify an active version".into(),
+                };
             };
-            let old_version = guard.active_key_version;
-            guard.retired_master_keys.insert(old_version, old_active);
-            guard.master_key = Some(new_key);
-            guard.active_key_version = version;
-            HsmResponse::MasterKeyVersionGenerated { version, shares }
+            let mut guard = state.write().await;
+            if let Some(prepared) = guard.prepared_keyring.as_ref() {
+                return if prepared.manifest == manifest {
+                    HsmResponse::MasterKeyActivationPrepared
+                } else {
+                    HsmResponse::Error {
+                        code: 409,
+                        message: "Another keyring activation is already prepared".into(),
+                    }
+                };
+            }
+            if let Err(message) = validate_manifest_transition(
+                guard.keyring_manifest.as_ref(),
+                &manifest,
+                active_version,
+                &guard.pending_master_keys,
+            ) {
+                return HsmResponse::Error { code: 409, message };
+            }
+            if guard
+                .pending_master_keys
+                .get(&active_version)
+                .is_none_or(|pending| !pending.verified)
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "The target key must be generated and verified before activation"
+                        .into(),
+                };
+            }
+            let Some(pending_key) = guard.pending_master_keys.get(&active_version) else {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "The target version is not pending in vHSM state".into(),
+                };
+            };
+            let active_metadata = manifest
+                .versions
+                .iter()
+                .find(|metadata| metadata.key_version == active_version);
+            if active_metadata.is_none_or(|metadata| {
+                metadata.ceremony_id != pending_key.ceremony_id
+                    || metadata.threshold != pending_key.threshold
+                    || metadata.total_shares != pending_key.total_shares
+            }) {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Activation manifest does not match the verified pending ceremony"
+                        .into(),
+                };
+            }
+            let Some((recovered_version, active_key)) = active else {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Activation manifest has no active master key".into(),
+                };
+            };
+            if recovered_version != active_version {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Recovered active version does not match the manifest".into(),
+                };
+            }
+            if pending_key
+                .key
+                .as_slice()
+                .ct_eq(active_key.as_slice())
+                .unwrap_u8()
+                != 1
+            {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Saved shares reconstruct a different key than the pending key".into(),
+                };
+            }
+            guard.prepared_keyring = Some(PreparedMasterKeyring {
+                active_key_version: active_version,
+                active_key,
+                retired_keys: retired,
+                pending_keys: pending,
+                manifest,
+            });
+            HsmResponse::MasterKeyActivationPrepared
+        }
+
+        HsmRequest::FinalizeMasterKeyActivation { manifest } => {
+            let mut guard = state.write().await;
+            let Some(prepared) = guard.prepared_keyring.as_ref() else {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "No verified master-key activation is prepared".into(),
+                };
+            };
+            if prepared.manifest != manifest {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Finalized manifest differs from the prepared activation".into(),
+                };
+            }
+            let prepared = guard.prepared_keyring.take().expect("prepared checked");
+            guard.master_key = Some(prepared.active_key);
+            guard.retired_master_keys = prepared.retired_keys;
+            guard.pending_master_keys = prepared.pending_keys;
+            guard
+                .pending_master_keys
+                .remove(&prepared.active_key_version);
+            guard.active_key_version = prepared.active_key_version;
+            guard.initialized = false;
+            guard.keyring_manifest = Some(prepared.manifest);
+            guard.cancel_unseal_timer();
+            HsmResponse::MasterKeyInitialized
+        }
+
+        HsmRequest::CancelPreparedMasterKeyActivation { ceremony_id } => {
+            let mut guard = state.write().await;
+            let Some(prepared) = guard.prepared_keyring.as_ref() else {
+                return HsmResponse::MasterKeyActivationCancelled;
+            };
+            let target_matches = prepared.manifest.versions.iter().any(|entry| {
+                entry.key_status == MasterKeyStatus::Active && entry.ceremony_id == ceremony_id
+            });
+            if !target_matches {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Cancellation ceremony ID does not match prepared activation".into(),
+                };
+            }
+            guard.prepared_keyring = None;
+            HsmResponse::MasterKeyActivationCancelled
+        }
+
+        HsmRequest::VerifyCurrentKeyringManifest { manifest } => {
+            let guard = state.read().await;
+            if guard.master_key.is_some()
+                && guard.keyring_manifest.as_ref() == Some(&manifest)
+                && manifest.active_version == Some(guard.active_key_version)
+            {
+                HsmResponse::KeyringManifestVerified
+            } else {
+                HsmResponse::Error {
+                    code: 409,
+                    message: "Supplied manifest is not the active vHSM keyring manifest".into(),
+                }
+            }
+        }
+
+        HsmRequest::AuthorizeKeyringOperations { manifest } => {
+            let mut guard = state.write().await;
+            if guard.keyring_manifest.as_ref() != Some(&manifest)
+                || guard.master_key.is_none()
+                || manifest.active_version != Some(guard.active_key_version)
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: "Audit authorization does not match the fully restored active keyring"
+                        .into(),
+                };
+            }
+            guard.initialized = true;
+            HsmResponse::KeyringOperationsAuthorized
         }
 
         HsmRequest::GenerateKek { algorithm } => {
@@ -688,6 +1304,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let wrapped_kek = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 root_key_version,
+                "wrapped-kek",
                 kek.as_ref(),
             ) {
                 Ok(value) => value,
@@ -752,6 +1369,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let kek = match crypto::decrypt_versioned_bytes(
                 root_key.as_ref(),
                 Some(wrapped_kek_version),
+                "wrapped-kek",
                 &wrapped_kek,
             ) {
                 Ok((value, _)) => value,
@@ -851,6 +1469,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let wrapped = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 version,
+                &format!("root-ca:{ca_tag}"),
                 private_vec.as_ref(),
             ) {
                 Ok(v) => v,
@@ -865,6 +1484,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let encrypted_private_key = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 version,
+                &format!("root-ca:{ca_tag}"),
                 cert_private_vec.as_ref(),
             ) {
                 Ok(v) => v,
@@ -910,6 +1530,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let decrypted = match crypto::decrypt_versioned_bytes(
                 root_key.as_ref(),
                 Some(blob_version),
+                &format!("root-ca:{ca_tag}"),
                 &encrypted_private_key,
             ) {
                 Ok((z, _)) => z,
@@ -1039,6 +1660,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let wrapped = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 key_version,
+                &format!("credential:{credential_id}"),
                 password_bytes.as_ref(),
             ) {
                 Ok(v) => v,
@@ -1102,6 +1724,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let res = crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 guard.active_key_version,
+                &key_id,
                 plaintext.as_ref(),
             );
 
@@ -1164,6 +1787,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let wrapped = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
                 guard.active_key_version,
+                "root-ca:root",
                 cert_private_vec.as_ref(),
             ) {
                 Ok(v) => v,
@@ -1217,8 +1841,12 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                     message: format!("Master key version {version} is not loaded"),
                 };
             };
-            let res =
-                crypto::decrypt_versioned_bytes(root_key.as_ref(), Some(version), &ciphertext);
+            let res = crypto::decrypt_versioned_bytes(
+                root_key.as_ref(),
+                Some(version),
+                &key_id,
+                &ciphertext,
+            );
 
             match res {
                 Ok((plaintext, _)) => {
@@ -1314,28 +1942,182 @@ mod tests {
     use crate::state::VhsmState;
     use base64::Engine;
     use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
+    use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus, MasterKeyVersionMetadata};
+    use std::collections::BTreeMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use zeroize::Zeroizing;
 
-    #[tokio::test]
-    async fn rotation_retains_old_key_and_decrypts_by_envelope_version() {
-        let state = Arc::new(RwLock::new(VhsmState::new()));
-        let first = handle_request(
-            HsmRequest::GenerateCeremony {
-                threshold: 2,
-                total_shares: 3,
+    async fn run_ceremony(
+        state: Arc<RwLock<VhsmState>>,
+        prior: Option<KeyringManifest>,
+        mut versions: Vec<MasterKeyShares>,
+        activate: bool,
+    ) -> (KeyringManifest, MasterKeyShares, Vec<MasterKeyShares>) {
+        let generated = handle_request(
+            if prior.is_some() {
+                HsmRequest::GenerateMasterKeyVersion {
+                    threshold: 2,
+                    total_shares: 3,
+                }
+            } else {
+                HsmRequest::GenerateCeremony {
+                    threshold: 2,
+                    total_shares: 3,
+                }
             },
             state.clone(),
         )
         .await;
-        let (version_one_shares, version_one) = match first {
-            HsmResponse::CeremonyGenerated { version, shares } => {
-                assert_eq!(version, 1);
-                (shares, version)
-            }
-            other => panic!("unexpected ceremony response: {other:?}"),
+        let (version, ceremony_id, shares) = match generated {
+            HsmResponse::PendingMasterKeyGenerated {
+                ceremony_id,
+                shares,
+            } => (shares.version, ceremony_id, shares.shares.clone()),
+            other => panic!("unexpected generated-key response: {other:?}"),
         };
+        assert!(matches!(
+            handle_request(
+                HsmRequest::VerifyPendingMasterKeyShares {
+                    ceremony_id,
+                    shares: MasterKeyShares {
+                        version,
+                        threshold: 2,
+                        total_shares: 3,
+                        shares: shares.clone(),
+                    },
+                },
+                state.clone(),
+            )
+            .await,
+            HsmResponse::PendingMasterKeyVerified
+        ));
+
+        let metadata = MasterKeyVersionMetadata {
+            key_version: version,
+            algorithm_id: "AES-256-GCM".into(),
+            key_purpose: "master_key".into(),
+            key_status: MasterKeyStatus::Pending,
+            parameters: BTreeMap::from([
+                ("key_bits".into(), "256".into()),
+                ("nonce_bits".into(), "96".into()),
+                ("tag_bits".into(), "128".into()),
+            ]),
+            ceremony_id,
+            threshold: 2,
+            total_shares: 3,
+            wrapped_key_format: "VKMS-v2".into(),
+        };
+        let mut pending_manifest = prior.unwrap_or_else(|| KeyringManifest {
+            format_version: 1,
+            keyring_id: uuid::Uuid::now_v7(),
+            generation: 0,
+            active_version: None,
+            versions: Vec::new(),
+            integrity: None,
+        });
+        pending_manifest.generation += 1;
+        pending_manifest.versions.push(metadata);
+        let pending_manifest = match handle_request(
+            HsmRequest::AuthenticateKeyringManifest {
+                manifest: pending_manifest,
+                signer_key_version: version,
+            },
+            state.clone(),
+        )
+        .await
+        {
+            HsmResponse::KeyringManifestAuthenticated { manifest } => manifest,
+            other => panic!("unexpected pending manifest response: {other:?}"),
+        };
+        let committed = handle_request(
+            HsmRequest::CommitPendingMasterKeyManifest {
+                manifest: pending_manifest.clone(),
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(
+            committed,
+            HsmResponse::PendingMasterKeyManifestCommitted
+        ));
+
+        let mut active_manifest = pending_manifest;
+        active_manifest.generation += 1;
+        for item in &mut active_manifest.versions {
+            if item.key_version == active_manifest.active_version.unwrap_or(0) {
+                item.key_status = MasterKeyStatus::Retired;
+            }
+            if item.key_version == version {
+                item.key_status = MasterKeyStatus::Active;
+            }
+        }
+        active_manifest.active_version = Some(version);
+        active_manifest.integrity = None;
+        let active_manifest = match handle_request(
+            HsmRequest::AuthenticateKeyringManifest {
+                manifest: active_manifest,
+                signer_key_version: version,
+            },
+            state.clone(),
+        )
+        .await
+        {
+            HsmResponse::KeyringManifestAuthenticated { manifest } => manifest,
+            other => panic!("unexpected active manifest response: {other:?}"),
+        };
+        let new_version = MasterKeyShares {
+            version,
+            threshold: 2,
+            total_shares: 3,
+            shares,
+        };
+        versions.push(new_version.clone());
+        if activate {
+            let activated = handle_request(
+                HsmRequest::ActivateMasterKeyVersion {
+                    manifest: active_manifest.clone(),
+                    versions: versions.clone(),
+                },
+                state.clone(),
+            )
+            .await;
+            assert!(
+                matches!(activated, HsmResponse::MasterKeyActivationPrepared),
+                "{activated:?}"
+            );
+            let finalized = handle_request(
+                HsmRequest::FinalizeMasterKeyActivation {
+                    manifest: active_manifest.clone(),
+                },
+                state.clone(),
+            )
+            .await;
+            assert!(
+                matches!(finalized, HsmResponse::MasterKeyInitialized),
+                "{finalized:?}"
+            );
+            let authorized = handle_request(
+                HsmRequest::AuthorizeKeyringOperations {
+                    manifest: active_manifest.clone(),
+                },
+                state.clone(),
+            )
+            .await;
+            assert!(
+                matches!(authorized, HsmResponse::KeyringOperationsAuthorized),
+                "{authorized:?}"
+            );
+        }
+        (active_manifest, new_version, versions)
+    }
+
+    #[tokio::test]
+    async fn rotation_retains_old_key_and_decrypts_by_envelope_version() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (manifest_one, version_one_shares, _) =
+            run_ceremony(state.clone(), None, Vec::new(), true).await;
+        let version_one = version_one_shares.version;
 
         let old_ciphertext = match handle_request(
             HsmRequest::Encrypt {
@@ -1357,21 +2139,13 @@ mod tests {
             other => panic!("unexpected encrypt response: {other:?}"),
         };
 
-        let new_shares = match handle_request(
-            HsmRequest::GenerateMasterKeyVersion {
-                threshold: 2,
-                total_shares: 3,
-            },
+        let (manifest_two, version_two_shares, _) = run_ceremony(
             state.clone(),
+            Some(manifest_one),
+            vec![version_one_shares.clone()],
+            true,
         )
-        .await
-        {
-            HsmResponse::MasterKeyVersionGenerated { version, shares } => {
-                assert_eq!(version, 2);
-                shares
-            }
-            other => panic!("unexpected rotation response: {other:?}"),
-        };
+        .await;
 
         let new_ciphertext = match handle_request(
             HsmRequest::Encrypt {
@@ -1426,24 +2200,24 @@ mod tests {
         let restore_state = Arc::new(RwLock::new(VhsmState::new()));
         let load = handle_request(
             HsmRequest::LoadMasterKeyring {
-                active_version: 2,
-                versions: vec![
-                    MasterKeyShares {
-                        version: 1,
-                        threshold: 2,
-                        shares: version_one_shares,
-                    },
-                    MasterKeyShares {
-                        version: 2,
-                        threshold: 2,
-                        shares: new_shares,
-                    },
-                ],
+                manifest: manifest_two.clone(),
+                versions: vec![version_one_shares, version_two_shares],
             },
             restore_state.clone(),
         )
         .await;
         assert!(matches!(load, HsmResponse::MasterKeyInitialized));
+        let authorized = handle_request(
+            HsmRequest::AuthorizeKeyringOperations {
+                manifest: manifest_two,
+            },
+            restore_state.clone(),
+        )
+        .await;
+        assert!(matches!(
+            authorized,
+            HsmResponse::KeyringOperationsAuthorized
+        ));
 
         match handle_request(
             HsmRequest::Decrypt {
@@ -1464,6 +2238,332 @@ mod tests {
             }
             other => panic!("unexpected restored decrypt response: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn generated_key_remains_pending_until_shares_are_verified_and_activation_is_committed() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let generated = handle_request(
+            HsmRequest::GenerateCeremony {
+                threshold: 2,
+                total_shares: 3,
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(
+            generated,
+            HsmResponse::PendingMasterKeyGenerated { shares, .. } if shares.version == 1
+        ));
+        {
+            let guard = state.read().await;
+            assert!(!guard.initialized);
+            assert!(guard.master_key.is_none());
+            assert!(guard.pending_master_keys.contains_key(&1));
+        }
+        let encrypt = handle_request(
+            HsmRequest::Encrypt {
+                key_id: "master_key".into(),
+                key_version: None,
+                plaintext: b"no active key".to_vec(),
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(encrypt, HsmResponse::Error { code: 403, .. }));
+
+        let premature = handle_request(
+            HsmRequest::AuthenticateKeyringManifest {
+                manifest: KeyringManifest {
+                    format_version: 1,
+                    keyring_id: uuid::Uuid::now_v7(),
+                    generation: 1,
+                    active_version: None,
+                    versions: Vec::new(),
+                    integrity: None,
+                },
+                signer_key_version: 1,
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(premature, HsmResponse::Error { .. }));
+        assert!(!state.read().await.initialized);
+    }
+
+    #[tokio::test]
+    async fn restart_restores_pending_version_without_activating_it_and_allows_explicit_resume() {
+        let generated_state = Arc::new(RwLock::new(VhsmState::new()));
+        let generated = handle_request(
+            HsmRequest::GenerateCeremony {
+                threshold: 2,
+                total_shares: 3,
+            },
+            generated_state.clone(),
+        )
+        .await;
+        let (version, ceremony_id, shares) = match generated {
+            HsmResponse::PendingMasterKeyGenerated {
+                ceremony_id,
+                shares,
+            } => (shares.version, ceremony_id, shares.shares.clone()),
+            other => panic!("unexpected generation response: {other:?}"),
+        };
+        assert!(matches!(
+            handle_request(
+                HsmRequest::VerifyPendingMasterKeyShares {
+                    ceremony_id,
+                    shares: MasterKeyShares {
+                        version,
+                        threshold: 2,
+                        total_shares: 3,
+                        shares: shares.clone(),
+                    },
+                },
+                generated_state.clone(),
+            )
+            .await,
+            HsmResponse::PendingMasterKeyVerified
+        ));
+        let pending_manifest = KeyringManifest {
+            format_version: 1,
+            keyring_id: uuid::Uuid::now_v7(),
+            generation: 1,
+            active_version: None,
+            versions: vec![MasterKeyVersionMetadata {
+                key_version: version,
+                algorithm_id: "AES-256-GCM".into(),
+                key_purpose: "master_key".into(),
+                key_status: MasterKeyStatus::Pending,
+                parameters: BTreeMap::from([
+                    ("key_bits".into(), "256".into()),
+                    ("nonce_bits".into(), "96".into()),
+                    ("tag_bits".into(), "128".into()),
+                ]),
+                ceremony_id,
+                threshold: 2,
+                total_shares: 3,
+                wrapped_key_format: "VKMS-v2".into(),
+            }],
+            integrity: None,
+        };
+        let pending_manifest = match handle_request(
+            HsmRequest::AuthenticateKeyringManifest {
+                manifest: pending_manifest,
+                signer_key_version: version,
+            },
+            generated_state.clone(),
+        )
+        .await
+        {
+            HsmResponse::KeyringManifestAuthenticated { manifest } => manifest,
+            other => panic!("unexpected manifest response: {other:?}"),
+        };
+        let master_key_shares = MasterKeyShares {
+            version,
+            threshold: 2,
+            total_shares: 3,
+            shares,
+        };
+
+        let restarted = Arc::new(RwLock::new(VhsmState::new()));
+        let loaded = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                manifest: pending_manifest.clone(),
+                versions: vec![master_key_shares.clone()],
+            },
+            restarted.clone(),
+        )
+        .await;
+        assert!(matches!(loaded, HsmResponse::MasterKeyInitialized));
+        {
+            let guard = restarted.read().await;
+            assert!(!guard.initialized);
+            assert!(guard.master_key.is_none());
+            assert!(guard.pending_master_keys.contains_key(&version));
+        }
+
+        let mut active_manifest = pending_manifest;
+        active_manifest.generation += 1;
+        active_manifest.active_version = Some(version);
+        active_manifest.versions[0].key_status = MasterKeyStatus::Active;
+        active_manifest.integrity = None;
+        let active_manifest = match handle_request(
+            HsmRequest::AuthenticateKeyringManifest {
+                manifest: active_manifest,
+                signer_key_version: version,
+            },
+            restarted.clone(),
+        )
+        .await
+        {
+            HsmResponse::KeyringManifestAuthenticated { manifest } => manifest,
+            other => panic!("unexpected activation manifest response: {other:?}"),
+        };
+        let prepared = handle_request(
+            HsmRequest::ActivateMasterKeyVersion {
+                manifest: active_manifest.clone(),
+                versions: vec![master_key_shares],
+            },
+            restarted.clone(),
+        )
+        .await;
+        assert!(matches!(prepared, HsmResponse::MasterKeyActivationPrepared));
+        assert!(!restarted.read().await.initialized);
+        let finalized = handle_request(
+            HsmRequest::FinalizeMasterKeyActivation {
+                manifest: active_manifest.clone(),
+            },
+            restarted.clone(),
+        )
+        .await;
+        assert!(matches!(finalized, HsmResponse::MasterKeyInitialized));
+        assert!(!restarted.read().await.initialized);
+        let authorized = handle_request(
+            HsmRequest::AuthorizeKeyringOperations {
+                manifest: active_manifest,
+            },
+            restarted.clone(),
+        )
+        .await;
+        assert!(matches!(
+            authorized,
+            HsmResponse::KeyringOperationsAuthorized
+        ));
+        assert!(restarted.read().await.initialized);
+    }
+
+    #[tokio::test]
+    async fn unseal_rejects_modified_manifest_and_missing_versions() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (manifest, version_one, versions) = run_ceremony(state, None, Vec::new(), true).await;
+
+        let mut modified = manifest.clone();
+        modified.generation += 1;
+        let modified_result = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                manifest: modified,
+                versions: versions.clone(),
+            },
+            Arc::new(RwLock::new(VhsmState::new())),
+        )
+        .await;
+        assert!(matches!(modified_result, HsmResponse::Error { .. }));
+
+        let mut mismatched_versions = versions.clone();
+        mismatched_versions[0].shares[0].1.push_str("tampered");
+        let mismatched_result = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                manifest: manifest.clone(),
+                versions: mismatched_versions,
+            },
+            Arc::new(RwLock::new(VhsmState::new())),
+        )
+        .await;
+        assert!(matches!(mismatched_result, HsmResponse::Error { .. }));
+
+        let incomplete_result = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                manifest,
+                versions: Vec::new(),
+            },
+            Arc::new(RwLock::new(VhsmState::new())),
+        )
+        .await;
+        assert!(matches!(incomplete_result, HsmResponse::Error { .. }));
+        assert_eq!(version_one.version, 1);
+    }
+
+    #[tokio::test]
+    async fn incomplete_activation_preserves_previous_active_keyring() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (manifest_one, shares_one, _) =
+            run_ceremony(state.clone(), None, Vec::new(), true).await;
+        let (manifest_two, _, mut versions) =
+            run_ceremony(state.clone(), Some(manifest_one), vec![shares_one], false).await;
+        versions.pop();
+        let response = handle_request(
+            HsmRequest::ActivateMasterKeyVersion {
+                manifest: manifest_two,
+                versions,
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(response, HsmResponse::Error { .. }));
+        let guard = state.read().await;
+        assert!(guard.initialized);
+        assert_eq!(guard.active_key_version, 1);
+        assert!(guard.prepared_keyring.is_none());
+    }
+
+    #[tokio::test]
+    async fn uncommitted_pending_key_can_be_cancelled_after_share_write_failure() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (manifest, old_shares, _) = run_ceremony(state.clone(), None, Vec::new(), true).await;
+        let generated = handle_request(
+            HsmRequest::GenerateMasterKeyVersion {
+                threshold: 2,
+                total_shares: 3,
+            },
+            state.clone(),
+        )
+        .await;
+        let (version, ceremony_id) = match generated {
+            HsmResponse::PendingMasterKeyGenerated {
+                ceremony_id,
+                shares,
+            } => (shares.version, ceremony_id),
+            other => panic!("unexpected pending key response: {other:?}"),
+        };
+        let cancelled = handle_request(
+            HsmRequest::CancelUncommittedPendingMasterKey {
+                version,
+                ceremony_id,
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(
+            cancelled,
+            HsmResponse::PendingMasterKeyCeremonyCancelled
+        ));
+        let guard = state.read().await;
+        assert!(guard.initialized);
+        assert_eq!(guard.active_key_version, old_shares.version);
+        assert_eq!(guard.keyring_manifest.as_ref(), Some(&manifest));
+        assert!(guard.pending_master_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_activation_requests_commit_at_most_once() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (manifest_one, shares_one, _) =
+            run_ceremony(state.clone(), None, Vec::new(), true).await;
+        let (manifest_two, _, versions) =
+            run_ceremony(state.clone(), Some(manifest_one), vec![shares_one], false).await;
+        let request = || HsmRequest::ActivateMasterKeyVersion {
+            manifest: manifest_two.clone(),
+            versions: versions.clone(),
+        };
+        let (first, second) = tokio::join!(
+            handle_request(request(), state.clone()),
+            handle_request(request(), state.clone()),
+        );
+        let successes = usize::from(matches!(first, HsmResponse::MasterKeyActivationPrepared))
+            + usize::from(matches!(second, HsmResponse::MasterKeyActivationPrepared));
+        assert_eq!(successes, 2, "same prepared activation must be idempotent");
+        let finalize = || HsmRequest::FinalizeMasterKeyActivation {
+            manifest: manifest_two.clone(),
+        };
+        let (first, second) = tokio::join!(
+            handle_request(finalize(), state.clone()),
+            handle_request(finalize(), state.clone()),
+        );
+        let commits = usize::from(matches!(first, HsmResponse::MasterKeyInitialized))
+            + usize::from(matches!(second, HsmResponse::MasterKeyInitialized));
+        assert_eq!(commits, 1, "concurrent finalization must commit once");
+        assert_eq!(state.read().await.active_key_version, 2);
     }
 
     #[tokio::test]
@@ -1547,6 +2647,7 @@ mod tests {
                 let (decrypted, version) = crypto::decrypt_versioned_bytes(
                     root.as_ref(),
                     Some(42),
+                    "root-ca:root",
                     &encrypted_private_key,
                 )
                 .expect("decrypt should succeed");
@@ -1765,16 +2866,21 @@ mod tests {
                 // Decrypt wrapped_password using master key
                 let guard = state.read().await;
                 let root = guard.master_key.as_ref().unwrap();
-                let (decrypted, version) =
-                    crypto::decrypt_versioned_bytes(root.as_ref(), Some(11), &wrapped_password)
-                        .expect("decrypt should succeed");
+                let (decrypted, version) = crypto::decrypt_versioned_bytes(
+                    root.as_ref(),
+                    Some(11),
+                    &format!("credential:{credential_id}"),
+                    &wrapped_password,
+                )
+                .expect("decrypt should succeed");
                 assert_eq!(version, 11);
                 let dec_vec: &Vec<u8> = decrypted.as_ref();
                 assert_eq!(dec_vec.as_slice(), pwd_bytes.as_slice());
 
-                // Nonce should be present (first 12 bytes) and non-zero
-                assert!(wrapped_password.len() > 12);
-                let nonce = &wrapped_password[8..20];
+                // V2 layout: fixed header + key identifier, then 12-byte nonce.
+                let nonce_start = 12 + format!("credential:{credential_id}").len();
+                assert!(wrapped_password.len() > nonce_start + 12);
+                let nonce = &wrapped_password[nonce_start..nonce_start + 12];
                 assert!(nonce.iter().any(|b| *b != 0));
             }
             other => panic!("unexpected response: {other:?}"),

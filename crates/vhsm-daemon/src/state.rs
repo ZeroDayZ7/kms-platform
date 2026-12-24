@@ -1,6 +1,25 @@
+use kms_core::keyring_manifest::KeyringManifest;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
+
+#[allow(dead_code)]
+pub struct PendingMasterKey {
+    pub key: Zeroizing<Vec<u8>>,
+    pub ceremony_id: uuid::Uuid,
+    pub threshold: u8,
+    pub total_shares: u8,
+    pub verified: bool,
+}
+
+#[allow(dead_code)]
+pub struct PreparedMasterKeyring {
+    pub active_key_version: u32,
+    pub active_key: Zeroizing<Vec<u8>>,
+    pub retired_keys: BTreeMap<u32, Zeroizing<Vec<u8>>>,
+    pub pending_keys: BTreeMap<u32, PendingMasterKey>,
+    pub manifest: KeyringManifest,
+}
 
 pub struct VhsmState {
     pub initialized: bool,
@@ -8,6 +27,10 @@ pub struct VhsmState {
     /// Active master key; retired versions remain in `retired_master_keys` until explicit removal.
     pub master_key: Option<Zeroizing<Vec<u8>>>,
     pub retired_master_keys: BTreeMap<u32, Zeroizing<Vec<u8>>>,
+    pub pending_master_keys: BTreeMap<u32, PendingMasterKey>,
+    pub keyring_manifest: Option<KeyringManifest>,
+    #[allow(dead_code)]
+    pub prepared_keyring: Option<PreparedMasterKeyring>,
     pub unseal_started_at: Option<Instant>,
     /// Map of loaded CA private keys held encrypted in RAM (Zeroizing) keyed by ca_tag
     pub active_ca_keys: std::collections::HashMap<String, Zeroizing<Vec<u8>>>,
@@ -21,6 +44,9 @@ impl VhsmState {
             active_key_version: 0,
             master_key: None,
             retired_master_keys: BTreeMap::new(),
+            pending_master_keys: BTreeMap::new(),
+            keyring_manifest: None,
+            prepared_keyring: None,
             unseal_started_at: None,
             active_ca_keys: std::collections::HashMap::new(),
         }
@@ -52,6 +78,12 @@ impl VhsmState {
             key.zeroize();
         }
         self.retired_master_keys.clear();
+        for pending in self.pending_master_keys.values_mut() {
+            pending.key.zeroize();
+        }
+        self.pending_master_keys.clear();
+        self.prepared_keyring = None;
+        self.keyring_manifest = None;
         self.initialized = false;
         self.active_key_version = 0;
         self.unseal_started_at = None;

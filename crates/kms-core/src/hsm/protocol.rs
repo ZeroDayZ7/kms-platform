@@ -1,3 +1,4 @@
+use crate::keyring_manifest::KeyringManifest;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::ZeroizeOnDrop;
@@ -6,6 +7,7 @@ use zeroize::ZeroizeOnDrop;
 pub struct MasterKeyShares {
     pub version: u32,
     pub threshold: u8,
+    pub total_shares: u8,
     pub shares: Vec<(u8, String)>,
 }
 
@@ -31,8 +33,39 @@ pub enum HsmRequest {
         total_shares: u8,
     },
     LoadMasterKeyring {
-        active_version: u32,
+        manifest: KeyringManifest,
         versions: Vec<MasterKeyShares>,
+    },
+    VerifyPendingMasterKeyShares {
+        ceremony_id: uuid::Uuid,
+        shares: MasterKeyShares,
+    },
+    AuthenticateKeyringManifest {
+        manifest: KeyringManifest,
+        signer_key_version: u32,
+    },
+    CommitPendingMasterKeyManifest {
+        manifest: KeyringManifest,
+    },
+    CancelUncommittedPendingMasterKey {
+        version: u32,
+        ceremony_id: uuid::Uuid,
+    },
+    ActivateMasterKeyVersion {
+        manifest: KeyringManifest,
+        versions: Vec<MasterKeyShares>,
+    },
+    FinalizeMasterKeyActivation {
+        manifest: KeyringManifest,
+    },
+    CancelPreparedMasterKeyActivation {
+        ceremony_id: uuid::Uuid,
+    },
+    VerifyCurrentKeyringManifest {
+        manifest: KeyringManifest,
+    },
+    AuthorizeKeyringOperations {
+        manifest: KeyringManifest,
     },
     GenerateMasterKeyVersion {
         threshold: u8,
@@ -101,17 +134,23 @@ pub enum HsmResponse {
     Pong,
     StatusInfo {
         initialized: bool,
+        keyring_loaded: bool,
         active_key_version: u32,
     },
-    // Odpowiedź z udziałami wygenerowanymi wewnątrz HSM
-    CeremonyGenerated {
-        version: u32,
-        shares: Vec<(u8, String)>,
+    PendingMasterKeyGenerated {
+        ceremony_id: uuid::Uuid,
+        shares: MasterKeyShares,
     },
-    MasterKeyVersionGenerated {
-        version: u32,
-        shares: Vec<(u8, String)>,
+    PendingMasterKeyVerified,
+    MasterKeyActivationPrepared,
+    MasterKeyActivationCancelled,
+    KeyringManifestVerified,
+    KeyringOperationsAuthorized,
+    KeyringManifestAuthenticated {
+        manifest: KeyringManifest,
     },
+    PendingMasterKeyManifestCommitted,
+    PendingMasterKeyCeremonyCancelled,
     MasterKeyInitialized,
     KekGenerated {
         wrapped_kek: Vec<u8>,
