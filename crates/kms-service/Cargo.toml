@@ -4,28 +4,25 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Unique dependencies for this crate
-async-trait = "0.1.92"
-base64 = "0.23.1"
-config = "0.15"
-dotenvy = "0.15"
-ed25519-dalek = { version = "2.2", features = ["serde", "rand_core", "pkcs8"] }
-fred = { version = "10.1.0", features = ["serde-json", "enable-rustls", "i-scripts", "i-acl"] }
-url = "2"
-governor = "0.10.4"
-pem = "3.0"
-pkcs8 = { version = "0.10", features = ["pem", "std"] }
-rand = "0.8"
-reqwest = { version = "0.12", features = ["json", "rustls-tls"] }
-rustls = { version = "0.23.48", default-features = false, features = ["std", "aws_lc_rs"] }
-tower = "0.5"
-tower_governor = "0.8.0"
-tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }
-tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
-webpki = { package = "rustls-webpki", version = "0.103.17", default-features = false, features = ["std", "aws-lc-rs"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-
-# Shared dependencies inherited from the workspace
+async-trait = { workspace = true }
+base64 = { workspace = true }
+config = { workspace = true }
+dotenvy = { workspace = true }
+ed25519-dalek = { workspace = true }
+fred = { workspace = true }
+url = { workspace = true }
+governor = { workspace = true }
+pem = { workspace = true }
+pkcs8 = { workspace = true }
+rand = { workspace = true }
+reqwest = { workspace = true }
+rustls = { workspace = true }
+tower = { workspace = true }
+tower_governor = { workspace = true }
+tower-http = { workspace = true }
+tokio-rustls = { workspace = true }
+webpki = { workspace = true }
+x25519-dalek = { workspace = true }
 anyhow = { workspace = true }
 axum = { workspace = true }
 chrono = { workspace = true }
@@ -35,27 +32,25 @@ hex = { workspace = true }
 hyper = { workspace = true }
 hyper-util = { workspace = true }
 http = { workspace = true }
-http-body-util = "0.1"
+http-body-util = { workspace = true }
 kms-core = { workspace = true }
 kms-db = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
+serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 sqlx = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal", "time", "net", "io-util"] }
+tokio = { workspace = true }
 tokio-util = { workspace = true }
 tonic = { workspace = true }
 prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 uuid = { workspace = true }
-zeroize = { workspace = true, features = ["zeroize_derive"] }
+zeroize = { workspace = true }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["full"] }
-testcontainers = "0.27.3"
-testcontainers-modules = "0.15.0"
-toml = "0.8"
-tempfile = "3.27"
+tokio = { workspace = true }
+toml = { workspace = true }
+tempfile = { workspace = true }
