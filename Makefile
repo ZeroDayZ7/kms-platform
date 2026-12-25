@@ -1,6 +1,6 @@
 export LANG = pl_PL.UTF-8
 
-.PHONY: all fcc fmt check clippy test net-up net-down docker-down docker-up docker-rebuild profile clean rebuild init unlock ca-init ca-load bootstrap setup-all unlock-dev init-dev activate-master-key-dev bootstrap-keys-dev ca-init-dev ca-load-dev bootstrap-dev migrate migrate-dev tools audit-verify audit-logs db-reset check-targets check-creds dev-build dev-infra dev dev-status dev-up dev-down dev-clean prod dev-recreate check-dev-config
+.PHONY: all fcc fmt check clippy test test-rust test-runtime test-runtime-health test-runtime-crypto test-runtime-authorization test-runtime-invalid-input net-up net-down docker-down docker-up docker-rebuild profile clean rebuild init unlock ca-init ca-load bootstrap setup-all unlock-dev init-dev activate-master-key-dev bootstrap-keys-dev ca-init-dev ca-load-dev bootstrap-dev migrate migrate-dev tools audit-verify audit-logs db-reset check-targets check-creds dev-build dev-infra dev dev-status dev-up dev-down dev-clean prod dev-recreate dev-recreate-vhsm check-dev-config
 
 DEV_COMPOSE = MSYS_NO_PATHCONV=1 docker compose -f docker-compose.yml -f docker-compose.dev.yml
 DEV_CLI = $(DEV_COMPOSE) --profile tools run --rm --no-deps kms-ceremony-cli cargo run -p kms-ceremony-cli --
@@ -20,8 +20,27 @@ check:
 clippy:
 	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
-test:
+# --- TESTY ---
+test: test-rust
+
+test-rust:
 	cargo test --workspace --all-targets --all-features
+
+# Runtime scripts require Git Bash/MSYS (for make), Python 3, Docker Compose v2.
+# Crypto/auth tests are explicit and may make authenticated changes/audit entries.
+test-runtime: test-runtime-health
+
+test-runtime-health:
+	bash tests/runtime/health.sh
+
+test-runtime-crypto:
+	bash tests/runtime/crypto/encrypt-decrypt.sh
+
+test-runtime-authorization:
+	bash tests/runtime/crypto/authorization.sh
+
+test-runtime-invalid-input:
+	bash tests/runtime/crypto/invalid-input.sh
 
 # --- ZARZĄDZANIE SIECIAMI (STALE SIECI) ---
 net-up:
@@ -199,5 +218,9 @@ dev-clean:
 prod: net-up
 	docker compose up --build
 
-dev-recreate: dev-up
+# dev-recreate: dev-up
+dev-recreate:
 	$(DEV_COMPOSE) up -d --wait --force-recreate kms-service
+
+dev-recreate-vhsm:
+	$(DEV_COMPOSE) up -d --wait --force-recreate vhsm-daemon

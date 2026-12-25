@@ -2,6 +2,19 @@
 
 These scripts target the existing Compose project. They do not start, stop, or restart services, run a key ceremony, create keys, or change the database schema. Python 3 and Docker Compose v2 are required; Bash wrappers support Git Bash/MSYS2 and PowerShell wrappers support Windows PowerShell/PowerShell 7.
 
+## Make targets
+
+| Command                           | Action                                                           |
+| --------------------------------- | ---------------------------------------------------------------- |
+| `make test`                       | Rust workspace tests only.                                       |
+| `make test-runtime`               | Health diagnostics only.                                         |
+| `make test-runtime-health`        | Detailed health check.                                           |
+| `make test-runtime-crypto`        | Real Encrypt/Decrypt HTTP round trips; appends audit events.     |
+| `make test-runtime-authorization` | Real authenticated HMAC/ACL HTTP requests; appends audit events. |
+| `make test-runtime-invalid-input` | Real authenticated negative HTTP requests.                       |
+
+GNU Make recipes use Bash and are supported from Git Bash/MSYS. From PowerShell, invoke the corresponding `.ps1` wrapper directly. No target installs Python or Docker. The test runner checks Docker/Compose availability and refuses API crypto/auth/invalid-input traffic while debug body logging is active.
+
 ## Health and lifecycle
 
 - Bash: `bash tests/runtime/health.sh`
@@ -26,9 +39,9 @@ Run only after confirming the KMS HTTP request logger is not configured at DEBUG
 
 Each mode prompts for the needed service ID(s) and HMAC secret(s); secrets are entered without echo and are never command-line arguments, environment variables, files, or output. The shared Python implementation creates request signatures in memory. Use the existing configured ACL credentials, not synthetic identities. Default IDs are suggestions only. The authorization test requires two distinct configured service secrets and expects the denied identity to have no Encrypt grant for the requested resource.
 
-The round-trip suite sends empty, short, UTF-8/Polish, special-character, JSON, 96 KiB text, 256 KiB payload, and five repeat cases. It prints only case labels and PASS/FAIL, never plaintext or API response bodies. It verifies successful audit rows have the expected actor and target. These calls intentionally append audit events; they do not create or rotate keys.
+The round-trip suite sends empty, short, UTF-8/Polish, special-character, JSON, 96 KiB text, 256 KiB payload, and five repeat cases. It prints only case labels and PASS/FAIL, never plaintext or API response bodies. It verifies successful audit rows have the expected actor and target. The invalid-input suite first performs one Encrypt request to obtain a valid ciphertext for the wrong-version check. These calls intentionally append audit events; they do not create or rotate keys.
 
-Authorization checks expect allowed encrypt/decrypt to return 200, ACL denials to return 403, missing/invalid HMAC to return 401, and audit attribution to identify both the allowed caller and the denied caller with their requested target. Invalid-input checks expect current Axum/API validation responses (invalid base64 400, malformed JSON 400/422, missing fields 422, malformed ciphertext/version 422). If implementation behavior changes, update the expected contract only after inspecting the handler/error mapping.
+Authorization checks expect allowed encrypt/decrypt to return 200, ACL denials to return 403, missing/invalid HMAC to return 401, and audit attribution to identify both the allowed caller and the denied caller with their requested target. Invalid-input checks expect current responses: malformed JSON 400, missing fields 422, invalid base64 400, and malformed ciphertext or mismatched key version 422. These expectations were checked against Axum 0.8 JSON rejection statuses and `AppError` response mapping. If implementation behavior changes, update the expected contract only after inspecting the handler/error mapping.
 
 ## Secret and log safety
 

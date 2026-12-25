@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import json
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -376,11 +377,6 @@ def crypto_roundtrip(args: argparse.Namespace) -> int:
         audit_ok = verify_audit_since(start_epoch, caller, target)
         report("Audit chain attribution", audit_ok, "successful encrypt/decrypt events attributed to caller and target")
         all_ok &= audit_ok
-
-        denied_audit_count = audit_event_count_since(start_epoch, denied_id, target, "ACCESS_DENIED")
-        denied_audit_ok = denied_audit_count is not None and denied_audit_count >= 1
-        report("Denied-operation audit", denied_audit_ok, "ACL denial attributed to denied caller and requested target")
-        all_ok &= denied_audit_ok
     finally:
         secret[:] = b"\x00" * len(secret)
     return 0 if all_ok else 1
@@ -436,6 +432,10 @@ def authorization(args: argparse.Namespace) -> int:
         denied = denied_result.status == 403
         report("Authenticated caller without grant", denied, f"HTTP {denied_result.status}; expected 403")
         all_ok &= denied
+        denied_audit_count = audit_event_count_since(start_epoch, denied_id, target, "ACCESS_DENIED")
+        denied_audit_ok = denied_audit_count is not None and denied_audit_count >= 1
+        report("Denied-operation audit", denied_audit_ok, "ACL denial attributed to denied caller and requested target")
+        all_ok &= denied_audit_ok
 
         unknown_target = http_request(
             "POST", base_url + API_ENCRYPT,
@@ -482,12 +482,35 @@ def invalid_input(args: argparse.Namespace) -> int:
         return 3
     caller, secret = secure_identity("Authorized", "citizen-docs-service")
     target = input("Authorized target service [docs-driver-license]: ").strip() or "docs-driver-license"
-    tests: list[tuple[str, bytes, int | tuple[int, ...]]] = [
-        ("invalid-json", b"{not-json", (400, 422)),
+    setup = http_request(
+        "POST",
+        base_url + API_ENCRYPT,
+        json_body({"target_service": target, "plaintext": base64.b64encode(b"runtime invalid-version probe").decode("ascii")}),
+        service_id=caller,
+        signing_secret=secret,
+    )
+    if setup.status != 200:
+        secret[:] = b"\x00" * len(secret)
+        report("Valid ciphertext setup for version check", False, f"HTTP {setup.status}")
+        return 1
+    try:
+        valid_ciphertext = json.loads(setup.body)
+        valid_ciphertext_b64 = valid_ciphertext["ciphertext"]
+        valid_version = valid_ciphertext["master_key_version"]
+        if not isinstance(valid_ciphertext_b64, str) or not isinstance(valid_version, int):
+            raise ValueError("unexpected Encrypt response")
+    except (ValueError, KeyError, TypeError):
+        secret[:] = b"\x00" * len(secret)
+        report("Valid ciphertext setup for version check", False, "unexpected Encrypt response")
+        return 1
+
+    unsupported_version = valid_version + 1 if valid_version < 2_147_483_647 else valid_version - 1
+    tests: list[tuple[str, bytes, int]] = [
+        ("invalid-json", b"{not-json", 400),
         ("missing-required-fields", b"{}", 422),
         ("invalid-base64", json_body({"target_service": target, "plaintext": "%%%"}), 400),
-        ("malformed-ciphertext", json_body({"target_service": target, "ciphertext": base64.b64encode(b"not-an-envelope").decode("ascii"), "master_key_version": 1}), 422),
-        ("unsupported-master-version", json_body({"target_service": target, "ciphertext": base64.b64encode(b"not-an-envelope").decode("ascii"), "master_key_version": 2147483647}), 422),
+        ("malformed-ciphertext", json_body({"target_service": target, "ciphertext": base64.b64encode(b"not-an-envelope").decode("ascii"), "master_key_version": valid_version}), 422),
+        ("unsupported-master-version", json_body({"target_service": target, "ciphertext": valid_ciphertext_b64, "master_key_version": unsupported_version}), 422),
     ]
     all_ok = True
     try:
@@ -508,6 +531,20 @@ def main() -> int:
     parser.add_argument("--base-url", default=BASE_URL_DEFAULT)
     args = parser.parse_args()
     try:
+        if shutil.which("docker") is None:
+            print("[BLOCKED] Docker CLI is unavailable; runtime diagnostics require Docker Compose.")
+            return 3
+        compose = subprocess.run(
+            ["docker", "compose", "version"],
+            cwd=ROOT,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+        if compose.returncode != 0:
+            print("[BLOCKED] Docker Compose v2 is unavailable; no runtime test was run.")
+            return 3
         if args.mode == "health":
             return health(args)
         if args.mode == "crypto":

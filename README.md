@@ -41,6 +41,14 @@ After the API is healthy, `make bootstrap-dev` optionally imports `out/bootstrap
 | `make bootstrap-dev`                   | Import the optional encrypted bootstrap file through KMS API.              |
 | `make ca-init-dev`, `make ca-load-dev` | Initialize/load Root CA through the authorized KMS API.                    |
 | `make dev-build`                       | Build development images without starting services.                        |
+| `make test`                            | Run Rust workspace tests only; does not run runtime/API tests.             |
+| `make test-runtime`                    | Run non-mutating runtime health diagnostics only.                          |
+| `make test-runtime-health`             | Alias for the detailed runtime health check.                               |
+| `make test-runtime-crypto`             | Explicit HTTP Encrypt/Decrypt round trips; appends audit events.           |
+| `make test-runtime-authorization`      | Explicit authenticated HMAC/ACL API tests; appends audit events.           |
+| `make test-runtime-invalid-input`      | Explicit authenticated invalid-request API tests.                          |
+
+Runtime Make targets require GNU Make from Git Bash/MSYS, Python 3 and Docker Compose v2. PowerShell users can invoke the matching `.ps1` wrappers under [tests/runtime](tests/runtime). The crypto, authorization and invalid-input targets send real HTTP requests; they prompt for existing HMAC credentials, append audit events, never create/rotate keys, and stop with `BLOCKED` while KMS debug body logging is enabled. Run `make test` for Rust tests only.
 
 ## Reset environment
 
