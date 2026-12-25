@@ -46,8 +46,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(not(unix))]
     {
-        let _ = state;
-        tracing::warn!("Środowisko nie-UNIX - vHSM działa w trybie mock.");
+        let lifecycle_state = state.read().await.lifecycle_state();
+        tracing::warn!(
+            state = lifecycle_state.as_str(),
+            "Non-Unix host: vHSM runs in mock mode"
+        );
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;

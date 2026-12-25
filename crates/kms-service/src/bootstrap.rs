@@ -21,38 +21,67 @@ use crate::{
 
 /// Sprawdza w pętli dostępność i stan odblokowania (unseal) vHSM przed podjęciem operacji bootstrapu
 pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
-    info!(
-        "🔍 Sprawdzanie dostępności i stanu vHSM na gnieździe: {}",
-        socket_path
-    );
+    info!("Checking vHSM availability");
 
     for attempt in 1..=12 {
-        let test_req = HsmRequest::Encrypt {
-            key_id: "master_key".to_string(),
-            key_version: None,
-            plaintext: b"healthcheck".to_vec(),
-        };
+        match send_hsm_request(socket_path, &HsmRequest::Status, None).await {
+            Ok(HsmResponse::StatusInfo {
+                initialized,
+                keyring_loaded,
+                ..
+            }) => {
+                info!("vHSM connection established");
+                let state = if initialized && keyring_loaded {
+                    "UNSEALED"
+                } else if keyring_loaded {
+                    "KEYRING_RESTORED_AWAITING_AUTHORIZATION"
+                } else {
+                    "WAITING_FOR_INITIALIZATION"
+                };
+                info!(state, "vHSM state reported by daemon");
 
-        match send_hsm_request(socket_path, &test_req, None).await {
-            Ok(HsmResponse::Encrypted { .. }) => {
-                info!("✅ vHSM jest podłączony i ODBLOKOWANY (Unsealed). Kontynuacja startu...");
-                return Ok(());
+                if initialized && keyring_loaded {
+                    let test_req = HsmRequest::Encrypt {
+                        key_id: "master_key".to_string(),
+                        key_version: None,
+                        plaintext: b"healthcheck".to_vec(),
+                    };
+                    match send_hsm_request(socket_path, &test_req, None).await {
+                        Ok(HsmResponse::Encrypted { .. }) => {
+                            info!("Cryptographic operations enabled");
+                            return Ok(());
+                        }
+                        Ok(HsmResponse::Error { code, .. }) => {
+                            warn!(
+                                attempt,
+                                code, "vHSM status is authorized but crypto probe failed"
+                            );
+                        }
+                        Err(error) => {
+                            warn!(attempt, %error, "vHSM crypto probe failed after status query");
+                        }
+                        _ => warn!(
+                            attempt,
+                            "vHSM returned an unexpected response to crypto probe"
+                        ),
+                    }
+                } else {
+                    warn!(
+                        attempt,
+                        state, "vHSM is not yet ready for cryptographic operations"
+                    );
+                }
             }
-            Ok(HsmResponse::Error { .. }) => {
-                warn!(
-                    attempt,
-                    "vHSM is not yet authorized for crypto operations; check unseal and KMS manifest authorization"
-                );
+            Ok(HsmResponse::Error { code, .. }) => {
+                warn!(attempt, code, "vHSM status request was rejected");
             }
             Err(err) => {
-                warn!(
-                    "⏳ Brak połączenia z gniazdem vHSM ({}) [{}]. Oczekiwanie na uruchomienie daemona...",
-                    socket_path, err
-                );
+                warn!(attempt, %err, "vHSM socket is unavailable; waiting for daemon");
             }
-            _ => {
-                warn!("⏳ Otrzymano nieoczekiwaną odpowiedź z vHSM. Ponawianie próby...");
-            }
+            _ => warn!(
+                attempt,
+                "vHSM returned an unexpected response to status query"
+            ),
         }
 
         if attempt < 12 {

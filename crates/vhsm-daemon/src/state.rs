@@ -3,6 +3,25 @@ use std::collections::BTreeMap;
 use std::time::Instant;
 use zeroize::{Zeroize, Zeroizing};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VhsmLifecycleState {
+    WaitingForInitialization,
+    InitializationReceived,
+    KeyringRestored,
+    Unsealed,
+}
+
+impl VhsmLifecycleState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WaitingForInitialization => "WAITING_FOR_INITIALIZATION",
+            Self::InitializationReceived => "INITIALIZATION_RECEIVED",
+            Self::KeyringRestored => "KEYRING_RESTORED_AWAITING_AUTHORIZATION",
+            Self::Unsealed => "UNSEALED",
+        }
+    }
+}
+
 #[allow(dead_code)]
 pub struct PendingMasterKey {
     pub key: Zeroizing<Vec<u8>>,
@@ -52,6 +71,18 @@ impl VhsmState {
         }
     }
 
+    pub fn lifecycle_state(&self) -> VhsmLifecycleState {
+        if self.initialized && self.master_key.is_some() {
+            VhsmLifecycleState::Unsealed
+        } else if self.master_key.is_some() {
+            VhsmLifecycleState::KeyringRestored
+        } else if !self.pending_master_keys.is_empty() {
+            VhsmLifecycleState::InitializationReceived
+        } else {
+            VhsmLifecycleState::WaitingForInitialization
+        }
+    }
+
     /// Rozpoczyna stoper 15 minut dla procedury Unseal (jeśli jeszcze nie ruszył)
     #[allow(dead_code)]
     //#region start_unseal_timer
@@ -71,6 +102,8 @@ impl VhsmState {
     /// Bezpieczne czyszczenie klucza w pamięci RAM
     //#region zeroize_key
     pub fn zeroize_key(&mut self) {
+        let had_keyring = self.master_key.is_some() || !self.retired_master_keys.is_empty();
+        let had_pending_keys = !self.pending_master_keys.is_empty();
         if let Some(mut key) = self.master_key.take() {
             key.zeroize();
         }
@@ -90,6 +123,12 @@ impl VhsmState {
         // zeroize loaded CA keys
         for (_k, mut v) in self.active_ca_keys.drain() {
             v.zeroize();
+        }
+        if had_keyring || had_pending_keys {
+            tracing::warn!(
+                state = "SEALED",
+                "vHSM key material was cleared from memory"
+            );
         }
     }
 
@@ -114,5 +153,48 @@ impl Drop for VhsmState {
     //#region drop
     fn drop(&mut self) {
         self.zeroize_key();
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::{PendingMasterKey, VhsmLifecycleState, VhsmState};
+    use zeroize::Zeroizing;
+
+    #[test]
+    fn lifecycle_state_reflects_existing_authoritative_state() {
+        let mut state = VhsmState::new();
+        assert_eq!(
+            state.lifecycle_state(),
+            VhsmLifecycleState::WaitingForInitialization
+        );
+
+        state.pending_master_keys.insert(
+            1,
+            PendingMasterKey {
+                key: Zeroizing::new(vec![0u8; 32]),
+                ceremony_id: uuid::Uuid::now_v7(),
+                threshold: 3,
+                total_shares: 5,
+                verified: false,
+            },
+        );
+        assert_eq!(
+            state.lifecycle_state(),
+            VhsmLifecycleState::InitializationReceived
+        );
+
+        state.pending_master_keys.clear();
+        state.master_key = Some(Zeroizing::new(vec![0u8; 32]));
+        assert_eq!(state.lifecycle_state(), VhsmLifecycleState::KeyringRestored);
+
+        state.initialized = true;
+        assert_eq!(state.lifecycle_state(), VhsmLifecycleState::Unsealed);
+        state.initialized = false;
+        state.master_key = None;
+        assert_eq!(
+            state.lifecycle_state(),
+            VhsmLifecycleState::WaitingForInitialization
+        );
     }
 }

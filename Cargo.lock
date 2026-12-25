@@ -1934,7 +1934,6 @@ dependencies = [
  "kms-db",
  "pem 3.0.6",
  "pkcs8 0.10.2",
- "prost",
  "rand 0.8.8",
  "reqwest",
  "rustls",

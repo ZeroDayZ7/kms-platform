@@ -98,7 +98,9 @@ pub async fn handle_unseal_hsm(
     {
         HsmResponse::MasterKeyInitialized => {
             if let Some(version) = active_version {
-                println!("Verified keyring restored. Manifest-selected active version: {version}.");
+                println!(
+                    "Shamir threshold satisfied; signed keyring restored. Manifest-selected active version: {version}."
+                );
             } else {
                 println!(
                     "Pending keyring restored without activation. Explicit approval and activation are still required."
