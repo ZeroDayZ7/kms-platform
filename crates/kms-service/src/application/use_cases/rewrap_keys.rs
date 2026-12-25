@@ -1,5 +1,5 @@
 use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
-use crate::domain::audit::models::{AuditAction, RequestContext};
+use crate::domain::audit::models::{AuditAction, AuditLog, AuditStatus, RequestContext};
 use crate::domain::audit::repository::AuditRepository;
 use crate::domain::audit::service::AuditService;
 use crate::domain::crypto::KmsCryptoService;
@@ -11,6 +11,35 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 pub const MAX_REWRAP_BATCH_SIZE: usize = 25;
+
+fn rewrap_audit_event(
+    context: &RequestContext,
+    target_version: i32,
+    phase: &str,
+    details: serde_json::Value,
+) -> AuditLog {
+    AuditLog::new(
+        Uuid::now_v7(),
+        context.actor_id.clone(),
+        ServiceId("master-keyring".into()),
+        AuditAction::RewrapKeys,
+        crate::domain::keys::models::KeyAlgorithm::AES256GCM,
+        AuditStatus::Success,
+        None,
+        Some(context.operation_id.clone()),
+        Some(context.operation_id.clone()),
+        None,
+        Some(
+            serde_json::json!({
+                "phase": phase,
+                "target_master_version": target_version,
+                "details": details,
+            })
+            .to_string(),
+        ),
+        chrono::Utc::now(),
+    )
+}
 
 pub struct RewrapKeysInput {
     pub target_master_version: i32,
@@ -190,7 +219,19 @@ where
                 .await?;
             if batch.is_empty() {
                 if key_repo
-                    .finish_or_restart_rewrap(input.target_master_version, worker_id)
+                    .finish_or_restart_rewrap(
+                        input.target_master_version,
+                        worker_id,
+                        rewrap_audit_event(
+                            &context,
+                            input.target_master_version,
+                            "completed",
+                            serde_json::json!({
+                                "total_rewrapped": total_rewrapped,
+                                "operation_id": input.operation_id,
+                            }),
+                        ),
+                    )
                     .await?
                 {
                     return Ok(RewrapKeysOutput {
@@ -247,8 +288,23 @@ where
                 });
             }
 
+            let planned_updates = updates.len();
             let updated = key_repo
-                .commit_rewrap_batch(input.target_master_version, worker_id, last_key_id, updates)
+                .commit_rewrap_batch(
+                    input.target_master_version,
+                    worker_id,
+                    last_key_id,
+                    updates,
+                    rewrap_audit_event(
+                        &context,
+                        input.target_master_version,
+                        "batch_committed",
+                        serde_json::json!({
+                            "last_key_id": last_key_id,
+                            "planned_updates": planned_updates,
+                        }),
+                    ),
+                )
                 .await?;
             total_rewrapped = total_rewrapped
                 .checked_add(updated as u64)
@@ -268,22 +324,7 @@ where
         )));
     }
     match result {
-        Ok(output) => {
-            audit_service
-                .record_success(
-                    &context,
-                    AuditAction::RewrapKeys,
-                    Some(serde_json::json!({
-                        "phase": "completed",
-                        "target_master_version": output.target_master_version,
-                        "rewrapped_this_run": output.rewrapped_this_run,
-                        "total_rewrapped": output.total_rewrapped,
-                        "completed": output.completed,
-                    })),
-                )
-                .await?;
-            Ok(output)
-        }
+        Ok(output) => Ok(output),
         Err(error) => {
             audit_service
                 .record_failure(
@@ -375,6 +416,7 @@ mod tests {
         fail_read_after_commit: bool,
         fail_commit: bool,
         mutation_before_commit: Option<(Uuid, crate::domain::crypto::EncryptedPrivateKey)>,
+        audit_events: Vec<AuditLog>,
     }
 
     #[derive(Default)]
@@ -474,6 +516,7 @@ mod tests {
             owner: Uuid,
             last_key_id: Uuid,
             updates: Vec<RewrapKeyUpdate>,
+            audit: AuditLog,
         ) -> AppResult<usize> {
             let mut state = self.state.lock().await;
             if state.fail_commit {
@@ -506,6 +549,7 @@ mod tests {
             state.cursor = Some(last_key_id);
             state.processed_count += updated as u64;
             state.commits += 1;
+            state.audit_events.push(audit);
             Ok(updated)
         }
 
@@ -513,6 +557,7 @@ mod tests {
             &self,
             target_master_version: i32,
             owner: Uuid,
+            audit: AuditLog,
         ) -> AppResult<bool> {
             let mut state = self.state.lock().await;
             if state.owner != Some(owner) {
@@ -528,6 +573,7 @@ mod tests {
             }
             state.completed = true;
             state.owner = None;
+            state.audit_events.push(audit);
             Ok(true)
         }
 
@@ -689,7 +735,7 @@ mod tests {
 
         {
             let logs = audit_repo.logs.lock().unwrap();
-            assert!(logs.len() >= 2);
+            assert!(!logs.is_empty());
             assert!(
                 logs.iter()
                     .all(|log| log.caller_service.0 == "trusted-admin")
@@ -699,6 +745,12 @@ mod tests {
                     .all(|log| log.operation_id.as_deref() == Some(operation_id_string.as_str()))
             );
         }
+        let persisted_events = repo.state.lock().await.audit_events.clone();
+        assert!(persisted_events.len() >= 2);
+        assert!(persisted_events.iter().all(|log| {
+            log.caller_service.0 == "trusted-admin"
+                && log.operation_id.as_deref() == Some(operation_id_string.as_str())
+        }));
 
         // A request body cannot grant itself authority: the trusted ID comes from the
         // authenticated caller argument, and a different caller is denied before work.

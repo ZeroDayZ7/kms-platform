@@ -9,6 +9,7 @@ use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
 use crate::{
     config::acl::AclSettings,
     domain::{
+        audit::models::{AuditAction, AuditLog, AuditStatus},
         crypto::KmsCryptoService,
         keys::{
             models::{KeyAlgorithm, KeyPairEntity, KeyPurpose, KeyStatus},
@@ -25,7 +26,7 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
         socket_path
     );
 
-    loop {
+    for attempt in 1..=12 {
         let test_req = HsmRequest::Encrypt {
             key_id: "master_key".to_string(),
             key_version: None,
@@ -37,10 +38,10 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
                 info!("✅ vHSM jest podłączony i ODBLOKOWANY (Unsealed). Kontynuacja startu...");
                 return Ok(());
             }
-            Ok(HsmResponse::Error { code, message }) => {
+            Ok(HsmResponse::Error { .. }) => {
                 warn!(
-                    "⏳ vHSM jest podłączony, ale ZABLOKOWANY (Sealed) lub niezainicjalizowany. Kod: {}, Wiadomość: '{}'. Oczekiwanie na Unseal via CLI...",
-                    code, message
+                    attempt,
+                    "vHSM is not yet authorized for crypto operations; check unseal and KMS manifest authorization"
                 );
             }
             Err(err) => {
@@ -54,23 +55,26 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if attempt < 12 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
+    anyhow::bail!("vHSM did not become operational within 60 seconds; inspect `make dev-status`, then run `make unlock-dev` or start KMS authorization as indicated")
 }
 
 /// Waits until vHSM has reconstructed a complete manifest-listed keyring. The keyring can
 /// remain non-operational until KMS validates and records its activation audit checkpoint.
 pub async fn wait_for_vhsm_keyring_loaded(socket_path: &str) -> anyhow::Result<()> {
-    loop {
+    for attempt in 1..=12 {
         match send_hsm_request(socket_path, &HsmRequest::Status, None).await {
             Ok(HsmResponse::StatusInfo {
                 keyring_loaded: true,
                 ..
             }) => return Ok(()),
-            Ok(HsmResponse::Error { code, message }) => {
+            Ok(HsmResponse::Error { .. }) => {
                 warn!(
-                    code,
-                    message, "vHSM is awaiting a complete keyring; waiting for unseal"
+                    attempt,
+                    "vHSM has not restored a complete keyring; waiting briefly for manifest unseal"
                 );
             }
             Err(error) => {
@@ -79,10 +83,56 @@ pub async fn wait_for_vhsm_keyring_loaded(socket_path: &str) -> anyhow::Result<(
                     "vHSM is unavailable while waiting for keyring restoration"
                 );
             }
-            _ => warn!("vHSM has not restored a complete keyring yet"),
+            _ => warn!(attempt, "vHSM has not restored a complete keyring yet"),
         }
-        tokio::time::sleep(Duration::from_secs(5)).await;
+        if attempt < 12 {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
     }
+    anyhow::bail!("vHSM keyring is still incomplete after 60 seconds; run `make dev-status` and restore the original signed manifest/shares")
+}
+
+pub async fn verify_and_preload_existing_keys<R>(
+    acl_settings: &AclSettings,
+    key_repo: Arc<R>,
+    crypto_service: Arc<dyn KmsCryptoService + Send + Sync>,
+    key_cache: Arc<crate::server::state::KeyCache>,
+) -> AppResult<()>
+where
+    R: KeyRepository,
+{
+    let active_keys = key_repo.get_all_active_keys().await?;
+    let key_map: HashMap<_, _> = active_keys
+        .into_iter()
+        .map(|key| ((key.service_id.clone(), key.algorithm), key))
+        .collect();
+    let active_master_version = crypto_service.current_master_key_version().await?;
+
+    for service_cfg in acl_settings.services.values() {
+        for rule in &service_cfg.allowed_access {
+            let Some(key) = key_map.get(&(rule.target_service.clone(), rule.algorithm)) else {
+                return Err(AppError::KeyNotFound(format!(
+                    "Required ACL key is missing for service '{}' and algorithm '{:?}'; run the explicit kms-service bootstrap-keys command",
+                    rule.target_service.0, rule.algorithm
+                )));
+            };
+            if rule.preload && key.encrypted_private_key.master_key_version == active_master_version
+            {
+                let plaintext = crypto_service
+                    .decrypt_private_key(&key.encrypted_private_key)
+                    .await?;
+                key_cache.insert(
+                    &key.service_id,
+                    key.algorithm,
+                    key.version,
+                    key.encrypted_private_key.master_key_version,
+                    plaintext,
+                );
+            }
+        }
+    }
+    info!("Existing ACL keys verified; no keys were generated during service startup.");
+    Ok(())
 }
 
 pub async fn bootstrap_keys<R>(
@@ -165,7 +215,30 @@ where
                         expires_at: None,
                     };
 
-                    key_repo.save_key(&new_key).await?;
+                    let operation_id = uuid::Uuid::now_v7().to_string();
+                    let audit = AuditLog::new(
+                        uuid::Uuid::now_v7(),
+                        crate::domain::keys::models::ServiceId("kms-service".into()),
+                        target_service.clone(),
+                        AuditAction::GenerateKey,
+                        algorithm,
+                        AuditStatus::Success,
+                        None,
+                        Some(operation_id.clone()),
+                        Some(operation_id),
+                        Some(new_key.id.to_string()),
+                        Some(
+                            serde_json::json!({
+                                "source": "startup_bootstrap",
+                                "target_service": target_service.0,
+                                "algorithm": algorithm,
+                                "version": new_key.version,
+                            })
+                            .to_string(),
+                        ),
+                        chrono::Utc::now(),
+                    );
+                    key_repo.save_key_with_audit(&new_key, false, audit).await?;
                     // dodaj do lokalnej mapy, żeby kolejne iteracje widziały nowy klucz
                     key_map.insert((target_service.clone(), algorithm), new_key.clone());
                     info!(

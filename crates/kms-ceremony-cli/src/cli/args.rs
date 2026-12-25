@@ -113,6 +113,22 @@ pub enum Commands {
         share_files: Vec<PathBuf>,
     },
 
+    /// Read-only vHSM, signed-manifest, and persisted-share readiness check.
+    Status {
+        #[arg(
+            short,
+            long,
+            env = "CRYPTO__HSM_SOCKET_PATH",
+            default_value = "/run/vhsm/vhsm.sock"
+        )]
+        socket_path: String,
+        #[arg(long = "shares-dir", default_value = "./out/shares")]
+        shares_dir: PathBuf,
+        /// Return non-zero unless an Active keyring is restored and ready for KMS authorization.
+        #[arg(long)]
+        require_kms_startable: bool,
+    },
+
     /// Szyfruje podany tekst za pomocą klucza HSM
     Encrypt {
         #[arg(

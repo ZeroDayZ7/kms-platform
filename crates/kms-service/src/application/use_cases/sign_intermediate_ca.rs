@@ -49,6 +49,13 @@ where
         input: SignIntermediateCaInput,
     ) -> AppResult<SignIntermediateCaOutput> {
         let caller = &input.caller_service;
+        let context = RequestContext {
+            operation_id: uuid::Uuid::now_v7().to_string(),
+            nonce: None,
+            actor_id: caller.clone(),
+            ip: None,
+            user_agent: None,
+        };
 
         if !authorize_control_action(
             &state.settings.acl.compile(),
@@ -57,13 +64,7 @@ where
         ) {
             self.audit_service
                 .record_access_denied(
-                    &RequestContext {
-                        operation_id: uuid::Uuid::now_v7().to_string(),
-                        nonce: None,
-                        actor_id: caller.clone(),
-                        ip: None,
-                        user_agent: None,
-                    },
+                    &context,
                     AuditAction::CaSignIntermediate,
                     "ACL policy violation for CA_SIGN_INTERMEDIATE",
                 )
@@ -78,24 +79,43 @@ where
             validity_days: input.validity_days,
         };
 
-        let response = crate::hsm::client::send_hsm_request(
+        self.audit_service
+            .record_started(
+                &context,
+                AuditAction::CaSignIntermediate,
+                Some(json!({
+                    "ca_tag": input.ca_tag,
+                    "validity_days": input.validity_days,
+                    "csr_pem_len": input.csr_pem.len(),
+                })),
+            )
+            .await?;
+
+        let response = match crate::hsm::client::send_hsm_request(
             &state.settings.crypto.hsm_socket_path,
             &req,
             None,
         )
-        .await?;
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                self.audit_service
+                    .record_failure(
+                        &context,
+                        AuditAction::CaSignIntermediate,
+                        "vHSM signing request failed".into(),
+                    )
+                    .await?;
+                return Err(error);
+            }
+        };
 
         match response {
             kms_core::hsm::protocol::HsmResponse::SignedIntermediate { certificate_pem } => {
                 self.audit_service
                     .record_success(
-                        &RequestContext {
-                            operation_id: uuid::Uuid::now_v7().to_string(),
-                            nonce: None,
-                            actor_id: caller.clone(),
-                            ip: None,
-                            user_agent: None,
-                        },
+                        &context,
                         AuditAction::CaSignIntermediate,
                         Some(json!({
                             "ca_tag": input.ca_tag,
@@ -108,43 +128,27 @@ where
 
                 Ok(SignIntermediateCaOutput { certificate_pem })
             }
-            kms_core::hsm::protocol::HsmResponse::Error { code, message } => {
+            kms_core::hsm::protocol::HsmResponse::Error { .. } => {
                 self.audit_service
                     .record_failure(
-                        &RequestContext {
-                            operation_id: uuid::Uuid::now_v7().to_string(),
-                            nonce: None,
-                            actor_id: caller.clone(),
-                            ip: None,
-                            user_agent: None,
-                        },
+                        &context,
                         AuditAction::CaSignIntermediate,
-                        format!("HSM error {code}: {message}"),
+                        "vHSM rejected CA signing request".into(),
                     )
                     .await?;
 
-                Err(AppError::CryptoError(
-                    format!("HSM error {code}: {message}"),
-                    None,
-                ))
+                Err(AppError::CryptoError("CA signing failed".into(), None))
             }
-            other => {
-                let detail = format!("Unexpected HSM response: {other:?}");
+            _other => {
                 self.audit_service
                     .record_failure(
-                        &RequestContext {
-                            operation_id: uuid::Uuid::now_v7().to_string(),
-                            nonce: None,
-                            actor_id: caller.clone(),
-                            ip: None,
-                            user_agent: None,
-                        },
+                        &context,
                         AuditAction::CaSignIntermediate,
-                        detail.clone(),
+                        "Unexpected vHSM response for CA signing".into(),
                     )
                     .await?;
 
-                Err(AppError::ValidationError(detail))
+                Err(AppError::CryptoError("CA signing failed".into(), None))
             }
         }
     }

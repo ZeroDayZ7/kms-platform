@@ -7,7 +7,7 @@ use crate::{
     config::acl::{CompiledAcl, ControlAction, authorize_control_action},
     domain::{
         audit::{
-            models::{AuditAction, RequestContext},
+            models::{AuditAction, AuditLog, AuditStatus, RequestContext},
             service::AuditService,
         },
         crypto::KmsCryptoService,
@@ -99,13 +99,9 @@ where
             return Err(AppError::Unauthorized);
         }
 
+        let replacing_existing = current_key.is_some();
         let version = match current_key {
-            Some(ref key) => {
-                self.key_repo
-                    .deactivate_keys_for_service(&input.service_id, input.algorithm)
-                    .await?;
-                key.version + 1
-            }
+            Some(ref key) => key.version + 1,
             None => 1,
         };
 
@@ -144,19 +140,31 @@ where
             expires_at: None,
         };
 
-        self.key_repo.save_key(&entity).await?;
-        self.audit_service
-            .record_success(
-                ctx,
-                AuditAction::GenerateKey,
-                Some(json!({
-                    "target_service": target_service.0,
+        let audit = AuditLog::new(
+            uuid::Uuid::now_v7(),
+            input.caller_service.clone(),
+            target_service,
+            AuditAction::GenerateKey,
+            input.algorithm,
+            AuditStatus::Success,
+            None,
+            Some(ctx.operation_id.clone()),
+            Some(ctx.operation_id.clone()),
+            Some(entity.id.to_string()),
+            Some(
+                json!({
+                    "target_service": entity.service_id.0,
                     "algorithm": input.algorithm,
                     "key_id": entity.id,
                     "version": entity.version,
                     "purpose": input.purpose
-                })),
-            )
+                })
+                .to_string(),
+            ),
+            Utc::now(),
+        );
+        self.key_repo
+            .save_key_with_audit(&entity, replacing_existing, audit)
             .await?;
 
         Ok(entity)

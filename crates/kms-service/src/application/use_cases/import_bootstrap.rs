@@ -323,45 +323,9 @@ pub async fn import_bootstrap(
     let action = "bootstrap:import";
 
     debug!(audit_id = %audit_id, "Pobieranie poprzedniego hasha z audit logu");
-    AuditQueries::lock_audit_chain_tx(&mut tx)
-        .await
-        .map_err(|err| {
-            error!(error = %err, "Błąd SQL podczas blokowania łańcucha audytu");
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
-    let prev_hash_row: Option<String> =
-        AuditQueries::latest_hash_tx(&mut tx).await.map_err(|err| {
-            error!(error = %err, "Błąd SQL podczas pobierania latest_hash_tx");
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-    let prev_hash = prev_hash_row.as_deref().unwrap_or("");
-    debug!(prev_hash = %prev_hash, "Wyznaczono bazowy prev_hash dla audytu");
-
-    let hash = kms_core::audit::compute_audit_hash(&kms_core::audit::AuditHashInput {
-        id: &audit_id.to_string(),
-        caller_service: &caller_service,
-        target_service: "bootstrap",
-        action,
-        algorithm: "bootstrap-import",
-        status: "Success",
-        reason: Some(&format!(
-            "imported {} total records (resources + credentials)",
-            resources_imported + credentials_imported
-        )),
-        prev_hash,
-        timestamp: &now,
-        request_id: None,
-        operation_id: None,
-        target_id: None,
-        metadata: Some("bootstrap_import_v2"),
-        hash_version: kms_core::audit::AuditHashVersion::CURRENT,
-    });
-    debug!(audit_id = %audit_id, computed_hash = %hash, "Obliczono hash audytowy");
-
-    AuditQueries::insert_tx(
+    AuditQueries::append_tx(
         &mut tx,
-        kms_db::repositories::AuditInsert {
+        kms_db::repositories::AuditEvent {
             id: audit_id,
             caller_service: caller_service.clone(),
             target_service: "bootstrap".to_string(),
@@ -372,9 +336,7 @@ pub async fn import_bootstrap(
                 "imported {} total records (resources + credentials)",
                 resources_imported + credentials_imported
             )),
-            prev_hash: prev_hash.to_string(),
-            hash,
-            signature: Some(Vec::<u8>::new()),
+            signature: None,
             request_id: None,
             operation_id: None,
             target_id: None,

@@ -84,14 +84,38 @@ pub async fn post_ca_load(
         }
     };
 
-    crate::hsm::client::load_root_ca(socket, &payload.ca_tag, &encrypted, None)
+    state
+        .audit_service
+        .record_started(
+            &context,
+            AuditAction::CaLoad,
+            Some(serde_json::json!({"ca_tag": payload.ca_tag})),
+        )
         .await
-        .map_err(|e| {
+        .map_err(|_| {
             (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("hsm error: {}", e),
+                "operation failed".into(),
             )
         })?;
+
+    if let Err(error) =
+        crate::hsm::client::load_root_ca(socket, &payload.ca_tag, &encrypted, None).await
+    {
+        let _ = state
+            .audit_service
+            .record_failure(
+                &context,
+                AuditAction::CaLoad,
+                "vHSM rejected CA load".into(),
+            )
+            .await;
+        tracing::error!(?error, ca_tag = %payload.ca_tag, "vHSM CA load failed");
+        return Err((
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "operation failed".into(),
+        ));
+    }
 
     state
         .audit_service
@@ -182,6 +206,21 @@ pub async fn post_ca_init(
         }
     }
 
+    state
+        .audit_service
+        .record_started(
+            &context,
+            AuditAction::CaInitialize,
+            Some(serde_json::json!({"ca_tag": payload.ca_tag, "algorithm": algorithm})),
+        )
+        .await
+        .map_err(|_| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            )
+        })?;
+
     let (encrypted_private_key, public_key, _master_key_version, generated_algorithm, certificate) =
         match kms_core::hsm::client::generate_root_ca_via_hsm(
             &state.settings.crypto.hsm_socket_path,
@@ -248,13 +287,25 @@ pub async fn post_ca_init(
         Ok(output) => Ok(Json(
             serde_json::json!({"root_ca_id": output.root_ca_id, "ceremony_id": output.ceremony_id}),
         )),
-        Err(e) => match e {
-            AppError::ValidationError(msg) => Err((axum::http::StatusCode::CONFLICT, msg)),
-            _ => Err((
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                format!("server error: {}", e),
-            )),
-        },
+        Err(error) => {
+            let _ = state
+                .audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::CaInitialize,
+                    "Root CA database commit failed after vHSM generation".into(),
+                )
+                .await;
+            match error {
+                AppError::ValidationError(message) => {
+                    Err((axum::http::StatusCode::CONFLICT, message))
+                }
+                _ => Err((
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "operation failed".into(),
+                )),
+            }
+        }
     }
 }
 

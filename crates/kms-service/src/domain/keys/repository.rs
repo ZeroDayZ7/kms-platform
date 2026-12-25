@@ -8,6 +8,7 @@ use chrono::DateTime;
 use chrono::Utc;
 use uuid::Uuid;
 
+use crate::domain::audit::models::AuditLog;
 use crate::domain::crypto::EncryptedPrivateKey;
 
 pub trait KeyRepository: Send + Sync {
@@ -15,10 +16,11 @@ pub trait KeyRepository: Send + Sync {
         &self,
     ) -> impl std::future::Future<Output = AppResult<i32>> + Send;
 
-    //#region save_key
-    fn save_key(
+    fn save_key_with_audit(
         &self,
         key: &KeyPairEntity,
+        revoke_existing: bool,
+        audit: AuditLog,
     ) -> impl std::future::Future<Output = AppResult<()>> + Send;
     //#region get_active_key
     fn get_active_key(
@@ -41,27 +43,12 @@ pub trait KeyRepository: Send + Sync {
     fn get_all_active_keys(
         &self,
     ) -> impl std::future::Future<Output = AppResult<Vec<KeyPairEntity>>> + Send;
-    //#region deactivate_keys_for_service
-    fn deactivate_keys_for_service(
-        &self,
-        service_id: &ServiceId,
-        algo: KeyAlgorithm,
-    ) -> impl std::future::Future<Output = AppResult<()>> + Send;
-
-    //#region update_key_status
-    fn update_key_status(
+    fn update_key_status_with_audit(
         &self,
         key_id: &Uuid,
         status: KeyStatus,
-        deprecated_until: Option<DateTime<Utc>>,
+        audit: AuditLog,
     ) -> impl std::future::Future<Output = AppResult<()>> + Send;
-
-    //#region compare_and_set_active_to_deprecated
-    fn compare_and_set_active_to_deprecated(
-        &self,
-        key_id: &Uuid,
-        deprecated_until: DateTime<Utc>,
-    ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
 
     //#region rotate_active_key
     fn rotate_active_key(
@@ -70,6 +57,7 @@ pub trait KeyRepository: Send + Sync {
         algorithm: KeyAlgorithm,
         new_key: &crate::domain::keys::models::KeyPairEntity,
         deprecated_until: Option<DateTime<Utc>>,
+        audit: AuditLog,
     ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
 
     //#region get_deprecated_keys_expired
@@ -140,12 +128,14 @@ pub trait RewrapRepository: Send + Sync {
         owner: Uuid,
         last_key_id: Uuid,
         updates: Vec<RewrapKeyUpdate>,
+        audit: AuditLog,
     ) -> impl std::future::Future<Output = AppResult<usize>> + Send;
 
     fn finish_or_restart_rewrap(
         &self,
         target_master_version: i32,
         owner: Uuid,
+        audit: AuditLog,
     ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
 
     fn release_rewrap_lease(

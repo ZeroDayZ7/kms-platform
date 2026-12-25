@@ -5,7 +5,7 @@ use serde_json::Value;
 use crate::{
     domain::{
         audit::{
-            models::{AuditAction, AuditLog, AuditStatus, CanonicalAuditEntry, RequestContext},
+            models::{AuditAction, AuditLog, AuditStatus, RequestContext},
             repository::AuditRepository,
         },
         keys::models::KeyAlgorithm,
@@ -35,24 +35,25 @@ where
         reason: Option<String>,
         algorithm: KeyAlgorithm,
     ) -> AppResult<()> {
-        let prev_hash = "0000000000000000000000000000000000000000000000000000000000000000";
-        let entry = CanonicalAuditEntry::new(ctx, action, status, details, prev_hash, algorithm);
-
+        let metadata = AuditLog::sanitize_details(details)
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .map_err(|_| {
+                crate::errors::AppError::SerializationError("Invalid audit metadata".into())
+            })?;
         let audit_log = AuditLog::new(
-            entry.id,
-            entry.caller_service,
-            entry.target_service,
-            entry.action,
+            uuid::Uuid::now_v7(),
+            ctx.actor_id.clone(),
+            ctx.actor_id.clone(),
+            action,
             algorithm,
-            entry.status,
-            reason.or(entry.reason),
-            entry.request_id,
-            entry.operation_id,
-            entry.target_id,
-            entry
-                .metadata
-                .map(|value| serde_json::to_string(&value).unwrap_or_default()),
-            entry.timestamp,
+            status,
+            reason,
+            Some(ctx.operation_id.clone()),
+            Some(ctx.operation_id.clone()),
+            None,
+            metadata,
+            chrono::Utc::now(),
         );
 
         self.repo.record(audit_log).await
@@ -75,6 +76,23 @@ where
         .await
     }
 
+    pub async fn record_started(
+        &self,
+        ctx: &RequestContext,
+        action: AuditAction,
+        details: Option<Value>,
+    ) -> AppResult<()> {
+        self.record_internal(
+            ctx,
+            action,
+            AuditStatus::Recorded,
+            details,
+            None,
+            KeyAlgorithm::AES256GCM,
+        )
+        .await
+    }
+
     pub async fn record_failure(
         &self,
         ctx: &RequestContext,
@@ -82,11 +100,12 @@ where
         reason: String,
     ) -> AppResult<()> {
         let sanitized = AuditLog::sanitize_reason(Some(&reason));
+        let safe_details = sanitized.clone().map(Value::String);
         self.record_internal(
             ctx,
             action,
             AuditStatus::Failure,
-            Some(Value::String(reason)),
+            safe_details,
             sanitized,
             KeyAlgorithm::AES256GCM,
         )
@@ -100,11 +119,12 @@ where
         reason: &str,
     ) -> AppResult<()> {
         let sanitized = AuditLog::sanitize_reason(Some(reason));
+        let safe_details = sanitized.clone().map(Value::String);
         self.record_internal(
             ctx,
             action,
             AuditStatus::AccessDenied,
-            Some(Value::String(reason.to_string())),
+            safe_details,
             sanitized,
             KeyAlgorithm::AES256GCM,
         )
@@ -118,11 +138,12 @@ where
         reason: &str,
     ) -> AppResult<()> {
         let sanitized = AuditLog::sanitize_reason(Some(reason));
+        let safe_details = sanitized.clone().map(Value::String);
         self.record_internal(
             ctx,
             action,
             AuditStatus::ValidationFailure,
-            Some(Value::String(reason.to_string())),
+            safe_details,
             sanitized,
             KeyAlgorithm::AES256GCM,
         )

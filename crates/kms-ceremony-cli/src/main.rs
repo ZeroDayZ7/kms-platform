@@ -8,6 +8,7 @@ use kms_ceremony_cli::cli::ceremony::{
 };
 use kms_ceremony_cli::cli::crypto_ops::{handle_decrypt, handle_encrypt};
 use kms_ceremony_cli::cli::import_bootstrap::handle_import_bootstrap;
+use kms_ceremony_cli::cli::status::handle_status;
 use kms_ceremony_cli::cli::unseal::handle_unseal_hsm;
 use kms_ceremony_cli::cli::verify_audit::handle_verify_audit;
 
@@ -48,6 +49,14 @@ async fn main() -> Result<()> {
             share_files,
         } => {
             handle_unseal_hsm(socket_path, threshold, shares_dir, share_files).await?;
+        }
+
+        Commands::Status {
+            socket_path,
+            shares_dir,
+            require_kms_startable,
+        } => {
+            handle_status(socket_path, shares_dir, require_kms_startable).await?;
         }
 
         Commands::Encrypt {

@@ -8,10 +8,7 @@ use crate::domain::audit::models::{AuditAction, RequestContext};
 use crate::domain::crypto::KmsCryptoService;
 use crate::server::extractors::authenticated_service::AuthenticatedService;
 use crate::server::state::AppState;
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-use kms_core::audit::{self as core_audit, AuditHashVersion};
-use kms_db::repositories::{AuditInsert, AuditQueries};
+use kms_db::repositories::{AuditEvent, AuditQueries};
 
 fn may_record_master_key_activation(
     acl: &CompiledAcl,
@@ -112,8 +109,8 @@ pub async fn register_ceremony_handler(
     }
 
     let event_status = "SUCCESS";
-    let manifest = serde_json::to_vec(&payload)
-        .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid payload: {}", e)))?;
+    let manifest = serde_json::to_string(&payload)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid ceremony payload".into()))?;
 
     let mut tx: Transaction<'_, Postgres> = state.db.begin().await.map_err(|e| {
         (
@@ -155,22 +152,6 @@ pub async fn register_ceremony_handler(
         ));
     }
 
-    let prev_hash = AuditQueries::latest_hash_tx(&mut tx)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("latest_hash: {}", e),
-            )
-        })?
-        .unwrap_or_default();
-
-    let metadata_str = match std::str::from_utf8(manifest.as_slice()) {
-        Ok(s) => s.to_string(),
-        Err(_) => BASE64_ENGINE.encode(manifest.as_slice()),
-    };
-
-    let audit_id = uuid::Uuid::new_v4();
     let now = chrono::Utc::now();
 
     let algorithm_name = payload
@@ -179,49 +160,31 @@ pub async fn register_ceremony_handler(
         .filter(|value| !value.trim().is_empty())
         .unwrap_or("ECDSA_P256");
 
-    let hash = core_audit::compute_audit_hash(&core_audit::AuditHashInput {
-        id: &audit_id.to_string(),
-        caller_service: &caller.0,
-        target_service: "keyring",
-        action: &payload.operation,
-        algorithm: algorithm_name,
-        status: event_status,
-        reason: None,
-        prev_hash: &prev_hash,
-        timestamp: &now,
-        request_id: None,
-        operation_id: Some(&ceremony_id.to_string()),
-        target_id: None,
-        metadata: Some(&metadata_str),
-        hash_version: AuditHashVersion::CURRENT,
-    });
-
-    let audit_row = AuditInsert {
-        id: audit_id,
-        caller_service: caller.0.clone(),
-        target_service: "keyring".to_string(),
-        action: payload.operation.clone(),
-        algorithm: algorithm_name.to_string(),
-        status: event_status.to_string(),
-        reason: None,
-        prev_hash: prev_hash.clone(),
-        hash,
-        signature: Some(Vec::new()),
-        request_id: None,
-        operation_id: Some(ceremony_id.to_string()),
-        target_id: None,
-        metadata: Some(metadata_str),
-        created_at: now,
-    };
-
-    AuditQueries::insert_tx(&mut tx, audit_row)
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("insert audit: {}", e),
-            )
-        })?;
+    AuditQueries::append_tx(
+        &mut tx,
+        AuditEvent {
+            id: uuid::Uuid::now_v7(),
+            caller_service: caller.0.clone(),
+            target_service: "keyring".to_string(),
+            action: payload.operation.clone(),
+            algorithm: algorithm_name.to_string(),
+            status: event_status.to_string(),
+            reason: None,
+            signature: None,
+            request_id: None,
+            operation_id: Some(ceremony_id.to_string()),
+            target_id: None,
+            metadata: Some(manifest),
+            created_at: now,
+        },
+    )
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("audit append failed: {}", e),
+        )
+    })?;
 
     tx.commit().await.map_err(|e| {
         (

@@ -1,4 +1,5 @@
 use chrono::{DateTime, Utc};
+use kms_core::audit::{AuditHashInput, AuditHashVersion, compute_audit_hash};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
@@ -19,10 +20,12 @@ pub struct AuditRow {
     pub target_id: Option<String>,
     pub metadata: Option<String>,
     pub created_at: DateTime<Utc>,
+    pub sequence: i64,
+    pub hash_version: String,
 }
 
 #[derive(Debug, Clone)]
-pub struct AuditInsert {
+pub struct AuditEvent {
     pub id: Uuid,
     pub caller_service: String,
     pub target_service: String,
@@ -30,8 +33,6 @@ pub struct AuditInsert {
     pub algorithm: String,
     pub status: String,
     pub reason: Option<String>,
-    pub prev_hash: String,
-    pub hash: String,
     pub signature: Option<Vec<u8>>,
     pub request_id: Option<String>,
     pub operation_id: Option<String>,
@@ -39,6 +40,17 @@ pub struct AuditInsert {
     pub metadata: Option<String>,
     pub created_at: DateTime<Utc>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppendedAuditEvent {
+    pub sequence: i64,
+    pub previous_hash: String,
+    pub hash: String,
+    pub hash_version: AuditHashVersion,
+}
+
+pub const AUDIT_CHAIN_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub const AUDIT_CHAIN_LOCK_KEY: i64 = 0x4B4D535F41554449_i64;
 
@@ -58,6 +70,86 @@ pub struct ProvisionedCredentialInsert {
 }
 
 impl AuditQueries {
+    pub async fn checkpoint(pool: &PgPool) -> Result<(i64, String), sqlx::Error> {
+        sqlx::query_as(
+            "SELECT last_sequence, last_hash FROM audit_chain_state WHERE singleton = TRUE",
+        )
+        .fetch_one(pool)
+        .await
+    }
+
+    pub async fn checkpoint_tx(
+        tx: &mut Transaction<'_, Postgres>,
+    ) -> Result<(i64, String), sqlx::Error> {
+        sqlx::query_as(
+            "SELECT last_sequence, last_hash FROM audit_chain_state WHERE singleton = TRUE",
+        )
+        .fetch_one(&mut **tx)
+        .await
+    }
+
+    pub async fn list_recent_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        limit: Option<usize>,
+        full: bool,
+    ) -> Result<Vec<AuditRow>, sqlx::Error> {
+        if full {
+            sqlx::query_as::<_, AuditRow>(
+                r#"SELECT id, caller_service, target_service, action, algorithm, status, reason,
+                          prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                          created_at, sequence, hash_version
+                   FROM audit_logs ORDER BY sequence ASC"#,
+            )
+            .fetch_all(&mut **tx)
+            .await
+        } else {
+            let mut rows = sqlx::query_as::<_, AuditRow>(
+                r#"SELECT id, caller_service, target_service, action, algorithm, status, reason,
+                          prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                          created_at, sequence, hash_version
+                   FROM audit_logs ORDER BY sequence DESC LIMIT $1"#,
+            )
+            .bind(i64::try_from(limit.unwrap_or(1000).saturating_add(1)).unwrap_or(i64::MAX))
+            .fetch_all(&mut **tx)
+            .await?;
+            rows.reverse();
+            Ok(rows)
+        }
+    }
+
+    pub async fn verification_page_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        after_sequence: i64,
+        limit: usize,
+    ) -> Result<Vec<AuditRow>, sqlx::Error> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        sqlx::query_as::<_, AuditRow>(
+            r#"SELECT id, caller_service, target_service, action, algorithm, status, reason,
+                      prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                      created_at, sequence, hash_version
+               FROM audit_logs WHERE sequence > $1 ORDER BY sequence ASC LIMIT $2"#,
+        )
+        .bind(after_sequence)
+        .bind(limit)
+        .fetch_all(&mut **tx)
+        .await
+    }
+
+    pub async fn verification_snapshot(
+        pool: &PgPool,
+        limit: usize,
+        full: bool,
+    ) -> Result<(Vec<AuditRow>, (i64, String)), sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let rows = Self::list_recent_tx(&mut tx, Some(limit), full).await?;
+        let checkpoint = Self::checkpoint_tx(&mut tx).await?;
+        tx.commit().await?;
+        Ok((rows, checkpoint))
+    }
+
     pub async fn lock_audit_chain_tx(
         tx: &mut Transaction<'_, Postgres>,
     ) -> Result<(), sqlx::Error> {
@@ -66,6 +158,154 @@ impl AuditQueries {
             .execute(&mut **tx)
             .await
             .map(|_| ())
+    }
+
+    pub async fn append(
+        pool: &PgPool,
+        event: AuditEvent,
+    ) -> Result<AppendedAuditEvent, sqlx::Error> {
+        let mut tx = pool.begin().await?;
+        let appended = Self::append_tx(&mut tx, event).await?;
+        tx.commit().await?;
+        Ok(appended)
+    }
+
+    pub async fn append_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        event: AuditEvent,
+    ) -> Result<AppendedAuditEvent, sqlx::Error> {
+        Self::lock_audit_chain_tx(tx).await?;
+        let (head_sequence, previous_hash): (i64, String) = sqlx::query_as(
+            "SELECT last_sequence, last_hash FROM audit_chain_state WHERE singleton = TRUE FOR UPDATE",
+        )
+        .fetch_one(&mut **tx)
+        .await?;
+
+        let tail = sqlx::query_as::<_, AuditRow>(
+            r#"SELECT id, caller_service, target_service, action, algorithm, status, reason,
+                      prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                      created_at, sequence, hash_version
+               FROM audit_logs ORDER BY sequence DESC LIMIT 1"#,
+        )
+        .fetch_optional(&mut **tx)
+        .await?;
+        if let Some(tail) = tail.as_ref() {
+            let version = tail
+                .hash_version
+                .parse::<AuditHashVersion>()
+                .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+            let expected_hash = compute_audit_hash(&AuditHashInput {
+                id: &tail.id.to_string(),
+                caller_service: &tail.caller_service,
+                target_service: &tail.target_service,
+                action: &tail.action,
+                algorithm: &tail.algorithm,
+                status: &tail.status,
+                reason: tail.reason.as_deref(),
+                prev_hash: &tail.prev_hash,
+                timestamp: &tail.created_at,
+                request_id: tail.request_id.as_deref(),
+                operation_id: tail.operation_id.as_deref(),
+                target_id: tail.target_id.as_deref(),
+                metadata: tail.metadata.as_deref(),
+                hash_version: version,
+                sequence: Some(tail.sequence),
+            });
+            if expected_hash != tail.hash {
+                return Err(sqlx::Error::Protocol(
+                    "Audit chain tail hash is invalid; refusing append".into(),
+                ));
+            }
+        }
+        let stored_sequence = tail.as_ref().map_or(0, |row| row.sequence);
+        let stored_hash = tail
+            .as_ref()
+            .map_or(AUDIT_CHAIN_GENESIS_HASH, |row| row.hash.as_str());
+        if stored_sequence != head_sequence || stored_hash != previous_hash {
+            return Err(sqlx::Error::Protocol(
+                "Audit checkpoint does not match the stored chain tail".into(),
+            ));
+        }
+        let sequence = head_sequence
+            .checked_add(1)
+            .ok_or_else(|| sqlx::Error::Protocol("Audit sequence overflow".into()))?;
+        let created_at =
+            DateTime::<Utc>::from_timestamp_micros(event.created_at.timestamp_micros())
+                .ok_or_else(|| sqlx::Error::Protocol("Audit timestamp is out of range".into()))?;
+        let hash_version = AuditHashVersion::CURRENT;
+        let hash = compute_audit_hash(&AuditHashInput {
+            id: &event.id.to_string(),
+            caller_service: &event.caller_service,
+            target_service: &event.target_service,
+            action: &event.action,
+            algorithm: &event.algorithm,
+            status: &event.status,
+            reason: event.reason.as_deref(),
+            prev_hash: &previous_hash,
+            timestamp: &created_at,
+            request_id: event.request_id.as_deref(),
+            operation_id: event.operation_id.as_deref(),
+            target_id: event.target_id.as_deref(),
+            metadata: event.metadata.as_deref(),
+            hash_version,
+            sequence: Some(sequence),
+        });
+        sqlx::query(
+            r#"INSERT INTO audit_logs (
+                id, caller_service, target_service, action, algorithm, status, reason,
+                prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                created_at, sequence, hash_version
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17
+            )"#,
+        )
+        .bind(event.id)
+        .bind(event.caller_service)
+        .bind(event.target_service)
+        .bind(event.action)
+        .bind(event.algorithm)
+        .bind(event.status)
+        .bind(event.reason)
+        .bind(&previous_hash)
+        .bind(&hash)
+        .bind(event.signature)
+        .bind(event.request_id)
+        .bind(event.operation_id)
+        .bind(event.target_id)
+        .bind(event.metadata)
+        .bind(created_at)
+        .bind(sequence)
+        .bind(hash_version.as_str())
+        .execute(&mut **tx)
+        .await?;
+
+        Ok(AppendedAuditEvent {
+            sequence,
+            previous_hash,
+            hash,
+            hash_version,
+        })
+    }
+
+    pub async fn append_once_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        event: AuditEvent,
+        operation_id: &str,
+        action: &str,
+    ) -> Result<bool, sqlx::Error> {
+        Self::lock_audit_chain_tx(tx).await?;
+        let already_recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE operation_id = $1 AND action = $2)",
+        )
+        .bind(operation_id)
+        .bind(action)
+        .fetch_one(&mut **tx)
+        .await?;
+        if already_recorded {
+            return Ok(false);
+        }
+        Self::append_tx(tx, event).await?;
+        Ok(true)
     }
 
     pub async fn list_recent(
@@ -77,9 +317,10 @@ impl AuditQueries {
             sqlx::query_as::<_, AuditRow>(
                 r#"
                 SELECT id, caller_service, target_service, action, algorithm, status, reason,
-                       prev_hash, hash, signature, request_id, operation_id, target_id, metadata, created_at
+                      prev_hash, hash, signature, request_id, operation_id, target_id, metadata, created_at,
+                      sequence, hash_version
                 FROM audit_logs
-                ORDER BY created_at ASC, id ASC
+                  ORDER BY sequence ASC
                 "#,
             )
             .fetch_all(pool)
@@ -88,13 +329,14 @@ impl AuditQueries {
             let mut rows = sqlx::query_as::<_, AuditRow>(
                 r#"
                 SELECT id, caller_service, target_service, action, algorithm, status, reason,
-                       prev_hash, hash, signature, request_id, operation_id, target_id, metadata, created_at
+                      prev_hash, hash, signature, request_id, operation_id, target_id, metadata, created_at,
+                      sequence, hash_version
                 FROM audit_logs
-                ORDER BY created_at DESC, id DESC
+                  ORDER BY sequence DESC
                 LIMIT $1
                 "#,
             )
-            .bind((limit.unwrap_or(1000) + 1) as i64)
+            .bind(i64::try_from(limit.unwrap_or(1000).saturating_add(1)).unwrap_or(i64::MAX))
             .fetch_all(pool)
             .await?;
             rows.reverse();
@@ -102,97 +344,29 @@ impl AuditQueries {
         }
     }
 
-    pub async fn active_signing_public_keys(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
-            "SELECT public_key_pem FROM keys WHERE purpose = 'Signing' AND is_active = TRUE",
+    pub async fn list_before_sequence(
+        pool: &PgPool,
+        before_sequence: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<AuditRow>, sqlx::Error> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut rows = sqlx::query_as::<_, AuditRow>(
+            r#"
+            SELECT id, caller_service, target_service, action, algorithm, status, reason,
+                   prev_hash, hash, signature, request_id, operation_id, target_id, metadata,
+                   created_at, sequence, hash_version
+            FROM audit_logs
+            WHERE ($1::BIGINT IS NULL OR sequence < $1)
+            ORDER BY sequence DESC
+            LIMIT $2
+            "#,
         )
+        .bind(before_sequence)
+        .bind(limit)
         .fetch_all(pool)
-        .await
-    }
-
-    pub async fn latest_hash(pool: &PgPool) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
-            "SELECT hash FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .fetch_optional(pool)
-        .await
-    }
-
-    pub async fn latest_hash_tx(
-        tx: &mut Transaction<'_, Postgres>,
-    ) -> Result<Option<String>, sqlx::Error> {
-        sqlx::query_scalar::<_, String>(
-            "SELECT hash FROM audit_logs ORDER BY created_at DESC, id DESC LIMIT 1",
-        )
-        .fetch_optional(&mut **tx)
-        .await
-    }
-
-    pub async fn insert(pool: &PgPool, row: AuditInsert) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            INSERT INTO audit_logs (
-                id, caller_service, target_service, action, algorithm,
-                status, reason, prev_hash, hash, signature, request_id,
-                operation_id, target_id, metadata, created_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-            )
-            "#,
-        )
-        .bind(row.id)
-        .bind(row.caller_service)
-        .bind(row.target_service)
-        .bind(row.action)
-        .bind(row.algorithm)
-        .bind(row.status)
-        .bind(row.reason)
-        .bind(row.prev_hash)
-        .bind(row.hash)
-        .bind(row.signature)
-        .bind(row.request_id)
-        .bind(row.operation_id)
-        .bind(row.target_id)
-        .bind(row.metadata)
-        .bind(row.created_at)
-        .execute(pool)
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn insert_tx(
-        tx: &mut Transaction<'_, Postgres>,
-        row: AuditInsert,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            r#"
-            INSERT INTO audit_logs (
-                id, caller_service, target_service, action, algorithm,
-                status, reason, prev_hash, hash, signature, request_id,
-                operation_id, target_id, metadata, created_at
-            ) VALUES (
-                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15
-            )
-            "#,
-        )
-        .bind(row.id)
-        .bind(row.caller_service)
-        .bind(row.target_service)
-        .bind(row.action)
-        .bind(row.algorithm)
-        .bind(row.status)
-        .bind(row.reason)
-        .bind(row.prev_hash)
-        .bind(row.hash)
-        .bind(row.signature)
-        .bind(row.request_id)
-        .bind(row.operation_id)
-        .bind(row.target_id)
-        .bind(row.metadata)
-        .bind(row.created_at)
-        .execute(&mut **tx)
-        .await
-        .map(|_| ())
+        .await?;
+        rows.reverse();
+        Ok(rows)
     }
 }
 
@@ -541,8 +715,54 @@ pub struct KeyQueries;
 
 impl KeyQueries {
     #[allow(clippy::too_many_arguments)]
-    pub async fn save_key(
-        pool: &PgPool,
+    pub async fn save_key_with_audit_tx(
+        tx: &mut Transaction<'_, Postgres>,
+        id: Uuid,
+        service_id: &str,
+        algorithm: &str,
+        version: u32,
+        encrypted_key_data: &[u8],
+        master_key_version: i32,
+        public_key_pem: &str,
+        purpose: &str,
+        status: &str,
+        is_active: bool,
+        revoke_existing: bool,
+        audit_event: AuditEvent,
+    ) -> Result<(), sqlx::Error> {
+        lock_key_master_version_writes(tx).await?;
+        ensure_master_key_version_not_stale(tx, master_key_version).await?;
+        if revoke_existing {
+            sqlx::query(
+                "UPDATE keys SET status = 'Revoked', is_active = FALSE WHERE service_id = $1 AND algorithm = $2 AND is_active = TRUE AND id <> $3",
+            )
+            .bind(service_id)
+            .bind(algorithm)
+            .bind(id)
+            .execute(&mut **tx)
+            .await?;
+        }
+        Self::save_key_tx(
+            tx,
+            id,
+            service_id,
+            algorithm,
+            version,
+            encrypted_key_data,
+            master_key_version,
+            public_key_pem,
+            purpose,
+            status,
+            is_active,
+        )
+        .await?;
+        AuditQueries::append_tx(tx, audit_event).await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn save_key_tx(
+        tx: &mut Transaction<'_, Postgres>,
         id: Uuid,
         service_id: &str,
         algorithm: &str,
@@ -554,9 +774,6 @@ impl KeyQueries {
         status: &str,
         is_active: bool,
     ) -> Result<(), sqlx::Error> {
-        let mut tx = pool.begin().await?;
-        lock_key_master_version_writes(&mut tx).await?;
-        ensure_master_key_version_not_stale(&mut tx, master_key_version).await?;
         sqlx::query(
             r#"
             INSERT INTO keys (
@@ -586,9 +803,9 @@ impl KeyQueries {
         .bind(purpose)
         .bind(status)
         .bind(is_active)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await
+        Ok(())
     }
 
     pub async fn get_active_key(
@@ -637,47 +854,26 @@ impl KeyQueries {
         .await
     }
 
-    pub async fn deactivate_keys_for_service(
-        pool: &PgPool,
-        service_id: &str,
-        algorithm: &str,
-    ) -> Result<(), sqlx::Error> {
-        sqlx::query(
-            "UPDATE keys SET status = 'Revoked', is_active = false WHERE service_id = $1 AND algorithm = $2 AND is_active = true",
-        )
-        .bind(service_id)
-        .bind(algorithm)
-        .execute(pool)
-        .await
-        .map(|_| ())
-    }
-
-    pub async fn update_key_status(
-        pool: &PgPool,
+    pub async fn update_key_status_with_audit_tx(
+        tx: &mut Transaction<'_, Postgres>,
         key_id: Uuid,
         status: &str,
         is_active: bool,
+        audit_event: AuditEvent,
     ) -> Result<(), sqlx::Error> {
-        sqlx::query("UPDATE keys SET status = $2, is_active = $3 WHERE id = $1")
-            .bind(key_id)
-            .bind(status)
-            .bind(is_active)
-            .execute(pool)
-            .await
-            .map(|_| ())
-    }
-
-    pub async fn compare_and_set_active_to_deprecated(
-        pool: &PgPool,
-        key_id: Uuid,
-    ) -> Result<bool, sqlx::Error> {
-        let result = sqlx::query(
-            "UPDATE keys SET status = 'Deprecated', is_active = false WHERE id = $1 AND status = 'Active'",
+        let update = sqlx::query(
+            "UPDATE keys SET status = $2, is_active = $3 WHERE id = $1 AND status = 'Deprecated'",
         )
         .bind(key_id)
-        .execute(pool)
+        .bind(status)
+        .bind(is_active)
+        .execute(&mut **tx)
         .await?;
-        Ok(result.rows_affected() == 1)
+        if update.rows_affected() != 1 {
+            return Err(sqlx::Error::RowNotFound);
+        }
+        AuditQueries::append_tx(tx, audit_event).await?;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -692,6 +888,7 @@ impl KeyQueries {
         public_key_pem: &str,
         purpose: &str,
         master_key_version: i32,
+        audit_event: AuditEvent,
     ) -> Result<bool, sqlx::Error> {
         let mut tx = pool.begin().await?;
         lock_key_master_version_writes(&mut tx).await?;
@@ -738,6 +935,9 @@ impl KeyQueries {
         .execute(&mut *tx)
         .await?;
 
+        if rows.rows_affected() == 1 {
+            AuditQueries::append_tx(&mut tx, audit_event).await?;
+        }
         tx.commit().await?;
         Ok(rows.rows_affected() == 1)
     }
@@ -885,6 +1085,7 @@ impl RewrapQueries {
         lease_seconds: i64,
         last_key_id: Uuid,
         updates: Vec<RewrapKeyUpdate>,
+        audit_event: AuditEvent,
     ) -> Result<usize, sqlx::Error> {
         let mut tx = pool.begin().await?;
         lock_key_master_version_writes(&mut tx).await?;
@@ -931,6 +1132,7 @@ impl RewrapQueries {
                 "Rewrap lease was lost before checkpoint commit".to_string(),
             ));
         }
+        AuditQueries::append_tx(&mut tx, audit_event).await?;
         tx.commit().await?;
         Ok(updated)
     }
@@ -940,6 +1142,7 @@ impl RewrapQueries {
         target_master_version: i32,
         owner: Uuid,
         lease_seconds: i64,
+        audit_event: AuditEvent,
     ) -> Result<bool, sqlx::Error> {
         let mut tx = pool.begin().await?;
         lock_key_master_version_writes(&mut tx).await?;
@@ -989,6 +1192,7 @@ impl RewrapQueries {
             .bind(target_master_version)
             .execute(&mut *tx)
             .await?;
+            AuditQueries::append_tx(&mut tx, audit_event).await?;
         }
         tx.commit().await?;
         Ok(!has_pending)

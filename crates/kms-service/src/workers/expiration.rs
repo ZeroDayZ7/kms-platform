@@ -4,17 +4,14 @@ use tokio::time::{Duration, sleep};
 use tokio_util::sync::CancellationToken;
 
 use crate::domain::audit::models::{AuditAction, AuditLog, AuditStatus};
-use crate::domain::audit::repository::AuditRepository;
 use crate::domain::keys::repository::KeyRepository;
 
-pub async fn run_expiration_worker<K, A>(
+pub async fn run_expiration_worker<K>(
     key_repo: Arc<K>,
-    audit_repo: Arc<A>,
     check_interval: Duration,
     shutdown_token: CancellationToken,
 ) where
     K: KeyRepository + Send + Sync + 'static,
-    A: AuditRepository + Send + Sync + 'static,
 {
     tokio::spawn(async move {
         loop {
@@ -24,7 +21,7 @@ pub async fn run_expiration_worker<K, A>(
                     break;
                 }
                 _ = async {
-                    if let Err(e) = process_expirations(Arc::clone(&key_repo), Arc::clone(&audit_repo)).await {
+                    if let Err(e) = process_expirations(Arc::clone(&key_repo)).await {
                         tracing::error!("Expiration worker error: {:?}", e);
                     }
                     sleep(check_interval).await;
@@ -34,29 +31,17 @@ pub async fn run_expiration_worker<K, A>(
     });
 }
 
-async fn process_expirations<K, A>(
-    key_repo: Arc<K>,
-    audit_repo: Arc<A>,
-) -> Result<(), Box<dyn std::error::Error>>
+async fn process_expirations<K>(key_repo: Arc<K>) -> Result<(), Box<dyn std::error::Error>>
 where
     K: KeyRepository + Send + Sync,
-    A: AuditRepository + Send + Sync,
 {
     let now = Utc::now();
     let expired = key_repo.get_deprecated_keys_expired(now).await?;
 
     for key in expired {
-        key_repo
-            .update_key_status(
-                &key.id,
-                crate::domain::keys::models::KeyStatus::Expired,
-                None,
-            )
-            .await?;
-
         let audit = AuditLog::new(
             uuid::Uuid::now_v7(),
-            key.service_id.clone(),
+            crate::domain::keys::models::ServiceId("kms-service".into()),
             key.service_id.clone(),
             AuditAction::KeyExpired,
             key.algorithm,
@@ -69,7 +54,13 @@ where
             Utc::now(),
         );
 
-        audit_repo.record(audit).await?;
+        key_repo
+            .update_key_status_with_audit(
+                &key.id,
+                crate::domain::keys::models::KeyStatus::Expired,
+                audit,
+            )
+            .await?;
     }
 
     Ok(())

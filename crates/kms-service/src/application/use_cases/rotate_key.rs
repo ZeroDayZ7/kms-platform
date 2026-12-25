@@ -5,7 +5,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
-use crate::domain::audit::models::{AuditAction, RequestContext};
+use crate::domain::audit::models::{AuditAction, AuditLog, AuditStatus, RequestContext};
 use crate::domain::audit::service::AuditService;
 use crate::domain::crypto::KmsCryptoService;
 use crate::domain::keys::models::{
@@ -131,6 +131,30 @@ where
             RotationReason::Compromised => None,
         };
 
+        let audit = AuditLog::new(
+            uuid::Uuid::now_v7(),
+            input.caller_service.clone(),
+            input.service_id.clone(),
+            AuditAction::KeyRotated,
+            input.algorithm,
+            AuditStatus::Success,
+            None,
+            Some(ctx.operation_id.clone()),
+            Some(ctx.operation_id.clone()),
+            Some(new_entity.id.to_string()),
+            Some(
+                json!({
+                    "service_id": input.service_id.0,
+                    "algorithm": input.algorithm,
+                    "reason": format!("{:?}", input.reason),
+                    "actor_id": input.caller_service.0,
+                    "new_version": new_entity.version
+                })
+                .to_string(),
+            ),
+            Utc::now(),
+        );
+
         let rotated = self
             .key_repo
             .rotate_active_key(
@@ -138,6 +162,7 @@ where
                 input.algorithm,
                 &new_entity,
                 deprecated_until,
+                audit,
             )
             .await?;
 
@@ -169,20 +194,6 @@ where
                 self.key_cache.remove(&input.service_id, input.algorithm);
             }
         }
-
-        self.audit_service
-            .record_success(
-                ctx,
-                AuditAction::KeyRotated,
-                Some(json!({
-                    "service_id": input.service_id.0,
-                    "algorithm": input.algorithm,
-                    "reason": format!("{:?}", input.reason),
-                    "actor_id": input.caller_service.0,
-                    "new_version": new_entity.version
-                })),
-            )
-            .await?;
 
         Ok(new_entity)
     }

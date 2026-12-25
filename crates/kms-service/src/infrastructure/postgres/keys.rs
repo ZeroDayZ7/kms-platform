@@ -69,7 +69,7 @@ fn parse_authoritative_master_key_version(metadata: &str) -> AppResult<i32> {
 impl KeyRepository for PgKeyRepository {
     async fn get_authoritative_master_key_version(&self) -> AppResult<i32> {
         let metadata: Option<String> = sqlx::query_scalar::<_, String>(
-            "SELECT metadata FROM audit_logs WHERE action = 'MasterKeyActivated' AND status = 'SUCCESS' ORDER BY created_at DESC, id DESC LIMIT 1",
+            "SELECT metadata FROM audit_logs WHERE action = 'MasterKeyActivated' AND status = 'SUCCESS' ORDER BY sequence DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await
@@ -85,13 +85,22 @@ impl KeyRepository for PgKeyRepository {
         parse_authoritative_master_key_version(&metadata)
     }
 
-    async fn save_key(&self, key_pair: &KeyPairEntity) -> AppResult<()> {
-        let status = format!("{:?}", key_pair.status)
-            .replace("Deprecated { valid_until: ... }", "Deprecated");
-        let is_active = matches!(key_pair.status, KeyStatus::Active);
-
-        KeyQueries::save_key(
-            &self.pool,
+    async fn save_key_with_audit(
+        &self,
+        key_pair: &KeyPairEntity,
+        revoke_existing: bool,
+        audit: crate::domain::audit::models::AuditLog,
+    ) -> AppResult<()> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let status = match key_pair.status {
+            KeyStatus::Active => "Active",
+            KeyStatus::Deprecated { .. } => "Deprecated",
+            KeyStatus::Revoked => "Revoked",
+            KeyStatus::Expired => "Expired",
+            KeyStatus::Compromised => "Compromised",
+        };
+        KeyQueries::save_key_with_audit_tx(
+            &mut tx,
             key_pair.id,
             &key_pair.service_id.0,
             &format!("{:?}", key_pair.algorithm),
@@ -100,16 +109,15 @@ impl KeyRepository for PgKeyRepository {
             key_pair.encrypted_private_key.master_key_version,
             &key_pair.public_key_pem,
             &format!("{:?}", key_pair.purpose),
-            &status,
-            is_active,
+            status,
+            matches!(key_pair.status, KeyStatus::Active),
+            revoke_existing,
+            super::audit::to_audit_event(audit),
         )
         .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
         self.publish_key_cache_invalidation().await;
-
         Ok(())
     }
 
@@ -182,28 +190,11 @@ impl KeyRepository for PgKeyRepository {
         rows.into_iter().map(map_key_row).collect()
     }
 
-    async fn deactivate_keys_for_service(
-        &self,
-        service_id: &ServiceId,
-        algo: KeyAlgorithm,
-    ) -> AppResult<()> {
-        KeyQueries::deactivate_keys_for_service(&self.pool, &service_id.0, &format!("{:?}", algo))
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-        self.publish_key_cache_invalidation().await;
-        Ok(())
-    }
-
-    async fn update_key_status(
+    async fn update_key_status_with_audit(
         &self,
         key_id: &Uuid,
         status: KeyStatus,
-        deprecated_until: Option<DateTime<Utc>>,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<()> {
         let status_str = match status {
             KeyStatus::Active => "Active",
@@ -213,40 +204,19 @@ impl KeyRepository for PgKeyRepository {
             KeyStatus::Compromised => "Compromised",
         };
         let is_active = matches!(status, KeyStatus::Active);
-        let _ = deprecated_until;
-
-        KeyQueries::update_key_status(&self.pool, *key_id, status_str, is_active)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        KeyQueries::update_key_status_with_audit_tx(
+            &mut tx,
+            *key_id,
+            status_str,
+            is_active,
+            super::audit::to_audit_event(audit),
+        )
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
         self.publish_key_cache_invalidation().await;
-
         Ok(())
-    }
-
-    async fn compare_and_set_active_to_deprecated(
-        &self,
-        key_id: &Uuid,
-        deprecated_until: DateTime<Utc>,
-    ) -> AppResult<bool> {
-        let _ = deprecated_until;
-        let updated = KeyQueries::compare_and_set_active_to_deprecated(&self.pool, *key_id)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-        if updated {
-            self.publish_key_cache_invalidation().await;
-        }
-        Ok(updated)
     }
 
     async fn rotate_active_key(
@@ -255,6 +225,7 @@ impl KeyRepository for PgKeyRepository {
         algorithm: KeyAlgorithm,
         new_key: &crate::domain::keys::models::KeyPairEntity,
         deprecated_until: Option<DateTime<Utc>>,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<bool> {
         let old_status = if deprecated_until.is_some() {
             "Deprecated"
@@ -273,11 +244,10 @@ impl KeyRepository for PgKeyRepository {
             &new_key.public_key_pem,
             &format!("{:?}", new_key.purpose),
             new_key.encrypted_private_key.master_key_version,
+            super::audit::to_audit_event(audit),
         )
         .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
+        .map_err(database_error)?;
         if rotated {
             self.publish_key_cache_invalidation().await;
         }
@@ -290,12 +260,7 @@ impl KeyRepository for PgKeyRepository {
     ) -> AppResult<Vec<KeyPairEntity>> {
         let rows = KeyQueries::get_deprecated_keys_expired(&self.pool)
             .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
+            .map_err(database_error)?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -407,6 +372,7 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
         owner: Uuid,
         last_key_id: Uuid,
         updates: Vec<crate::domain::keys::repository::RewrapKeyUpdate>,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<usize> {
         let mut db_updates = Vec::with_capacity(updates.len());
         for update in updates {
@@ -430,6 +396,7 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
             60,
             last_key_id,
             db_updates,
+            super::audit::to_audit_event(audit),
         )
         .await
         .map_err(database_error)?;
@@ -443,10 +410,17 @@ impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
         &self,
         target_master_version: i32,
         owner: Uuid,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<bool> {
-        RewrapQueries::finish_or_restart(&self.pool, target_master_version, owner, 60)
-            .await
-            .map_err(database_error)
+        RewrapQueries::finish_or_restart(
+            &self.pool,
+            target_master_version,
+            owner,
+            60,
+            super::audit::to_audit_event(audit),
+        )
+        .await
+        .map_err(database_error)
     }
 
     async fn release_rewrap_lease(&self, target_master_version: i32, owner: Uuid) -> AppResult<()> {

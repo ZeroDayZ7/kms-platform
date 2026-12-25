@@ -241,6 +241,13 @@ impl AppState {
         shutdown_token: CancellationToken,
     ) -> AppResult<Self> {
         let pg_pool = init_postgres(&settings.database).await?;
+        let audit_report = crate::handlers::audit::verify_full_chain(&pg_pool).await?;
+        if !audit_report.ok {
+            return Err(crate::errors::AppError::Conflict(format!(
+                "Audit history/checkpoint integrity verification failed: {}",
+                audit_report.errors.join("; ")
+            )));
+        }
 
         let redis_manager = if settings.redis.enabled {
             Some(Arc::new(RedisManager::new(&settings.redis).await?))
@@ -321,7 +328,6 @@ impl AppState {
 
         let _ = crate::workers::expiration::run_expiration_worker(
             key_repo.clone(),
-            audit_repo.clone(),
             settings.crypto.expiration_check_duration(),
             shutdown_token.clone(),
         )

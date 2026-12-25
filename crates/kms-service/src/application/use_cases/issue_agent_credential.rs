@@ -1,14 +1,14 @@
 use chrono::{DateTime, Utc};
-use kms_core::audit::{AuditHashInput, compute_audit_hash};
 use kms_db::{
     Postgres, Transaction,
-    repositories::{AuditQueries, CredentialQueries},
+    repositories::{AuditEvent, AuditQueries, CredentialQueries},
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::crypto::KmsCryptoService;
 use crate::{
+    domain::audit::models::{AuditAction, RequestContext},
     errors::{AppError, AppResult},
     server::state::AppState,
 };
@@ -405,6 +405,26 @@ impl IssueAgentCredentialUseCase {
         // 6. Utworzenie użytkownika bezpośrednio u target providera (np. Postgres)
         let provider = state.provider_factory.get(&target_type_clean)?;
 
+        let audit_context = RequestContext {
+            operation_id: generated.credential_id.to_string(),
+            nonce: None,
+            actor_id: crate::domain::keys::models::ServiceId(input.caller_service.clone()),
+            ip: None,
+            user_agent: None,
+        };
+        state
+            .audit_service
+            .record_started(
+                &audit_context,
+                AuditAction::IssueAgentCredential,
+                Some(serde_json::json!({
+                    "credential_id": generated.credential_id,
+                    "target_service": input.target_service,
+                    "target_type": target_type_clean,
+                })),
+            )
+            .await?;
+
         let secret_bytes = BASE64
             .decode(generated.plaintext_password.as_str())
             .map_err(|e| {
@@ -436,44 +456,69 @@ impl IssueAgentCredentialUseCase {
         let provider_credential = match provider_result {
             Ok(c) => c,
             Err(e) => {
-                let _ = update_provisioned_credential_status_tx(
-                    &mut tx,
-                    generated.credential_id,
-                    ProvisioningStatus::Failed.as_str(),
-                )
-                .await;
                 let _ = tx.rollback().await;
+                state
+                    .audit_service
+                    .record_failure(
+                        &audit_context,
+                        AuditAction::IssueAgentCredential,
+                        "External credential provisioning failed".into(),
+                    )
+                    .await?;
                 return Err(e);
             }
         };
 
-        // 7. Zaaktualizowanie statusu po uzyskaniu aktywnego konta w target providera
-        update_provisioned_credential_status_tx(
-            &mut tx,
-            generated.credential_id,
-            ProvisioningStatus::Active.as_str(),
-        )
-        .await?;
+        let finalize_result = async move {
+            update_provisioned_credential_status_tx(
+                &mut tx,
+                generated.credential_id,
+                ProvisioningStatus::Active.as_str(),
+            )
+            .await?;
+            insert_audit_log_tx(
+                &mut tx,
+                &input.caller_service,
+                &input.target_service,
+                &action,
+                &generated.credential_id,
+                created_at,
+            )
+            .await?;
+            tx.commit().await.map_err(|error| {
+                AppError::database_error_with_source("Credential DB commit failed", error)
+            })?;
+            Ok::<(), AppError>(())
+        }
+        .await;
 
-        // 8. Zapis wpisu audytowego
-        insert_audit_log_tx(
-            &mut tx,
-            &input.caller_service,
-            &input.target_service,
-            &action,
-            &generated.credential_id,
-            created_at,
-        )
-        .await?;
-
-        // 9. Zatwierdzenie transakcji
-        if let Err(commit_err) = tx.commit().await {
-            let _ = provider
+        if finalize_result.is_err() {
+            if provider
                 .revoke_user(&admin_conn, &provider_credential.username)
-                .await;
-            return Err(AppError::Internal(format!(
-                "DB commit failed: {commit_err}"
-            )));
+                .await
+                .is_err()
+            {
+                state
+                    .audit_service
+                    .record_failure(
+                        &audit_context,
+                        AuditAction::IssueAgentCredential,
+                        "Database finalization and provider compensation failed".into(),
+                    )
+                    .await?;
+                return Err(AppError::Internal(
+                    "Credential provisioning could not be finalized or compensated".into(),
+                ));
+            }
+            state
+                .audit_service
+                .record_failure(
+                    &audit_context,
+                    AuditAction::IssueAgentCredential,
+                    "Database finalization failed; external credential was revoked".into(),
+                )
+                .await?;
+            return Err(AppError::Internal("Credential provisioning failed".into()));
         }
 
         Ok(IssueAgentCredentialOutput {
@@ -642,35 +687,9 @@ pub async fn insert_audit_log_tx(
     credential_id: &Uuid,
     timestamp: DateTime<Utc>,
 ) -> AppResult<()> {
-    AuditQueries::lock_audit_chain_tx(tx).await.map_err(|err| {
-        AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-    })?;
-
-    let prev_hash_row: Option<String> = AuditQueries::latest_hash_tx(tx).await.map_err(|err| {
-        AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-    })?;
-
-    let prev_hash = prev_hash_row.as_deref().unwrap_or("");
-    let hash = compute_audit_hash(&AuditHashInput {
-        id: &credential_id.to_string(),
-        caller_service,
-        target_service,
-        action,
-        algorithm: "db-credentials",
-        status: "Success",
-        reason: Some("agent credential provisioned"),
-        prev_hash,
-        timestamp: &timestamp,
-        request_id: None,
-        operation_id: None,
-        target_id: Some(&credential_id.to_string()),
-        metadata: Some("credential_provisioned"),
-        hash_version: kms_core::audit::AuditHashVersion::CURRENT,
-    });
-
-    AuditQueries::insert_tx(
+    AuditQueries::append_tx(
         tx,
-        kms_db::repositories::AuditInsert {
+        AuditEvent {
             id: Uuid::now_v7(),
             caller_service: caller_service.to_string(),
             target_service: target_service.to_string(),
@@ -678,11 +697,9 @@ pub async fn insert_audit_log_tx(
             algorithm: "db-credentials".to_string(),
             status: "Success".to_string(),
             reason: Some("agent credential provisioned".to_string()),
-            prev_hash: prev_hash.to_string(),
-            hash,
-            signature: Some(Vec::<u8>::new()),
-            request_id: None,
-            operation_id: None,
+            signature: None,
+            request_id: Some(credential_id.to_string()),
+            operation_id: Some(credential_id.to_string()),
             target_id: Some(credential_id.to_string()),
             metadata: Some("credential_provisioned".to_string()),
             created_at: timestamp,
@@ -832,6 +849,50 @@ mod tests {
             eprintln!("SKIP: audit_logs table not present for concurrency test");
             return;
         }
+        let checkpoint_table: bool =
+            sqlx::query_scalar("SELECT to_regclass('audit_chain_state') IS NOT NULL")
+                .fetch_one(&pool)
+                .await
+                .expect("checkpoint schema lookup must succeed");
+        if !checkpoint_table {
+            eprintln!("SKIP: audit checkpoint migration is not applied");
+            return;
+        }
+
+        let checkpoint_before_rollback = AuditQueries::checkpoint(&pool)
+            .await
+            .expect("audit checkpoint must be readable before rollback test");
+        let mut rollback_tx = pool.begin().await.expect("test transaction begins");
+        AuditQueries::append_tx(
+            &mut rollback_tx,
+            kms_db::repositories::AuditEvent {
+                id: Uuid::now_v7(),
+                caller_service: "audit-test".into(),
+                target_service: "audit-test".into(),
+                action: "rollback-test".into(),
+                algorithm: "test".into(),
+                status: "SUCCESS".into(),
+                reason: None,
+                signature: None,
+                request_id: None,
+                operation_id: Some(Uuid::now_v7().to_string()),
+                target_id: None,
+                metadata: None,
+                created_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("append inside rollback transaction succeeds");
+        rollback_tx
+            .rollback()
+            .await
+            .expect("test transaction rolls back");
+        assert_eq!(
+            AuditQueries::checkpoint(&pool)
+                .await
+                .expect("audit checkpoint remains readable after rollback"),
+            checkpoint_before_rollback
+        );
 
         let group_id = Uuid::now_v7();
         let mut handles = Vec::new();
@@ -840,42 +901,17 @@ mod tests {
             let pool = pool.clone();
             let task = tokio::spawn(async move {
                 let mut tx = pool.begin().await.unwrap();
-                AuditQueries::lock_audit_chain_tx(&mut tx).await.unwrap();
-
-                let prev_hash_row: Option<String> =
-                    AuditQueries::latest_hash_tx(&mut tx).await.unwrap();
-                let prev_hash = prev_hash_row.as_deref().unwrap_or("");
-                let audit_id = Uuid::now_v7();
-                let hash = compute_audit_hash(&AuditHashInput {
-                    id: &audit_id.to_string(),
-                    caller_service: "audit-test",
-                    target_service: "audit-test",
-                    action: "concurrency-test",
-                    algorithm: "concurrency-test",
-                    status: "Success",
-                    reason: Some("concurrency regression test"),
-                    prev_hash,
-                    timestamp: &Utc::now(),
-                    request_id: Some(&format!("req-{group_id}-{i}")),
-                    operation_id: Some(&format!("op-{group_id}-{i}")),
-                    target_id: Some(&format!("target-{group_id}-{i}")),
-                    metadata: Some("concurrency_regression"),
-                    hash_version: kms_core::audit::AuditHashVersion::CURRENT,
-                });
-
-                AuditQueries::insert_tx(
+                AuditQueries::append_tx(
                     &mut tx,
-                    kms_db::repositories::AuditInsert {
-                        id: audit_id,
+                    kms_db::repositories::AuditEvent {
+                        id: Uuid::now_v7(),
                         caller_service: "audit-test".to_string(),
                         target_service: "audit-test".to_string(),
                         action: "concurrency-test".to_string(),
                         algorithm: "concurrency-test".to_string(),
                         status: "Success".to_string(),
                         reason: Some("concurrency regression test".to_string()),
-                        prev_hash: prev_hash.to_string(),
-                        hash,
-                        signature: Some(Vec::<u8>::new()),
+                        signature: None,
                         request_id: Some(format!("req-{group_id}-{i}")),
                         operation_id: Some(format!("op-{group_id}-{i}")),
                         target_id: Some(format!("target-{group_id}-{i}")),
@@ -897,12 +933,65 @@ mod tests {
         }
 
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM audit_logs WHERE caller_service = 'audit-test' AND target_service = 'audit-test' AND action = 'concurrency-test'",
+            "SELECT COUNT(*) FROM audit_logs WHERE caller_service = 'audit-test' AND action = 'concurrency-test' AND operation_id LIKE $1",
         )
+        .bind(format!("op-{group_id}-%"))
         .fetch_one(&pool)
         .await
         .unwrap();
 
         assert_eq!(count, 8);
+
+        let duplicate_operation_id = format!("dedupe-{group_id}");
+        let mut duplicate_handles = Vec::new();
+        for _ in 0..8 {
+            let pool = pool.clone();
+            let duplicate_operation_id = duplicate_operation_id.clone();
+            duplicate_handles.push(tokio::spawn(async move {
+                let mut tx = pool.begin().await.expect("idempotency transaction begins");
+                let inserted = AuditQueries::append_once_tx(
+                    &mut tx,
+                    kms_db::repositories::AuditEvent {
+                        id: Uuid::now_v7(),
+                        caller_service: "audit-test".into(),
+                        target_service: "audit-test".into(),
+                        action: "idempotency-test".into(),
+                        algorithm: "test".into(),
+                        status: "SUCCESS".into(),
+                        reason: None,
+                        signature: None,
+                        request_id: Some(duplicate_operation_id.clone()),
+                        operation_id: Some(duplicate_operation_id.clone()),
+                        target_id: None,
+                        metadata: Some("{}".into()),
+                        created_at: Utc::now(),
+                    },
+                    &duplicate_operation_id,
+                    "idempotency-test",
+                )
+                .await
+                .expect("idempotent append succeeds");
+                tx.commit().await.expect("idempotency transaction commits");
+                inserted
+            }));
+        }
+        let mut inserted_count = 0;
+        for handle in duplicate_handles {
+            inserted_count += usize::from(handle.await.expect("idempotency task completes"));
+        }
+        assert_eq!(inserted_count, 1);
+
+        let rows = AuditQueries::list_recent(&pool, None, true)
+            .await
+            .expect("full audit chain query must succeed");
+        let checkpoint = AuditQueries::checkpoint(&pool)
+            .await
+            .expect("durable audit checkpoint must be readable");
+        let report = crate::handlers::audit::verify_rows(&rows, &checkpoint, true, None);
+        assert!(
+            report.ok,
+            "audit chain must remain linear: {:?}",
+            report.errors
+        );
     }
 }

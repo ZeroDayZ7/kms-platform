@@ -23,6 +23,44 @@ pub async fn handle_unseal_hsm(
     let manifest = load_keyring_manifest(&shares_dir)
         .await?
         .ok_or_else(|| anyhow::anyhow!("A signed keyring manifest is required for unseal"))?;
+    match send_hsm_request(&socket_path, &HsmRequest::Status, None).await? {
+        HsmResponse::StatusInfo {
+            initialized,
+            keyring_loaded: true,
+            active_key_version,
+        } => {
+            if manifest.active_version != Some(active_key_version) {
+                bail!("Loaded vHSM active version does not match the signed manifest; refusing to replace the loaded keyring");
+            }
+            if initialized {
+                match send_hsm_request(
+                    &socket_path,
+                    &HsmRequest::VerifyCurrentKeyringManifest {
+                        manifest: manifest.clone(),
+                    },
+                    None,
+                )
+                .await?
+                {
+                    HsmResponse::KeyringManifestVerified => {
+                        println!("Signed keyring manifest is already loaded, authorized, and verified; no unseal action was needed.");
+                        return Ok(());
+                    }
+                    HsmResponse::Error { .. } => {
+                        bail!("Loaded vHSM keyring does not match the signed manifest; refusing to continue")
+                    }
+                    _ => bail!("Unexpected vHSM response while checking the loaded manifest"),
+                }
+            }
+            println!("Keyring is loaded but awaiting KMS authorization; do not generate or replace shares.");
+            return Ok(());
+        }
+        HsmResponse::StatusInfo { .. } => {}
+        HsmResponse::Error { code, message } => {
+            bail!("Could not inspect vHSM before unseal [{code}]: {message}")
+        }
+        _ => bail!("Unexpected vHSM status response before unseal"),
+    }
     let records = if share_files.is_empty() {
         load_share_directory(&shares_dir).await?
     } else {

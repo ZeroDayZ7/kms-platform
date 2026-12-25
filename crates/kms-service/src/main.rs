@@ -8,7 +8,8 @@ use kms_core::hsm::{
 use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
 use kms_service::application::use_cases::rewrap_keys::{RewrapKeysInput, rewrap_keys};
 use kms_service::bootstrap::{
-    bootstrap_keys, wait_for_vhsm_keyring_loaded, wait_for_vhsm_unsealed,
+    bootstrap_keys, verify_and_preload_existing_keys, wait_for_vhsm_keyring_loaded,
+    wait_for_vhsm_unsealed,
 };
 use kms_service::config;
 use kms_service::domain::{
@@ -35,6 +36,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve,
+    /// Explicitly create missing service keys configured by the ACL (never run by Serve).
+    BootstrapKeys,
     Rewrap {
         #[arg(long)]
         target_version: i32,
@@ -68,17 +71,8 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .context("Krytyczny błąd inicjalizacji AppState")?;
 
-            wait_for_vhsm_keyring_loaded(&settings.crypto.hsm_socket_path).await?;
-
             let startup_audit = PgAuditRepository::new(state.db.clone());
-            record_unlogged_master_key_activations(
-                &state,
-                &startup_audit,
-                &settings.crypto.hsm_socket_path,
-            )
-            .await
-            .context("Failed to persist master-key activation audit events")?;
-            wait_for_vhsm_unsealed(&settings.crypto.hsm_socket_path).await?;
+            prepare_vhsm_for_kms(&state, &startup_audit, &settings.crypto.hsm_socket_path).await?;
             startup_audit
                 .record(AuditLog::new(
                     uuid::Uuid::now_v7(),
@@ -99,15 +93,15 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
             info!("🧠 Application state initialized");
 
-            // 3. Generowanie i zaszyfrowanie brakujących kluczy w DB
-            bootstrap_keys(
+            // Normal startup is read-only with respect to configured key inventory.
+            verify_and_preload_existing_keys(
                 &settings.acl,
                 state.key_repo.clone(),
                 state.crypto_service.clone(),
                 state.key_cache.clone(),
             )
             .await
-            .context("Krytyczny błąd bootstrapu kluczy KMS")?;
+            .context("Required ACL keys are missing or unavailable; run `make bootstrap-keys-dev` explicitly")?;
 
             let addr: SocketAddr = format!("{}:{}", settings.server.host, settings.server.port)
                 .parse()
@@ -338,6 +332,25 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             state.shutdown().await;
             info!("✅ Server shutdown complete");
         }
+        Command::BootstrapKeys => {
+            let shutdown_token = CancellationToken::new();
+            let state = AppState::new(settings.clone(), shutdown_token.clone())
+                .await
+                .context("Could not initialize KMS state for explicit key bootstrap")?;
+            let audit_repo = PgAuditRepository::new(state.db.clone());
+            prepare_vhsm_for_kms(&state, &audit_repo, &settings.crypto.hsm_socket_path).await?;
+            bootstrap_keys(
+                &settings.acl,
+                state.key_repo.clone(),
+                state.crypto_service.clone(),
+                state.key_cache.clone(),
+            )
+            .await
+            .context("Explicit ACL key bootstrap failed")?;
+            shutdown_token.cancel();
+            state.shutdown().await;
+            println!("Configured ACL keys are present. No Shamir shares or master keys were generated.");
+        }
         Command::Rewrap {
             target_version,
             batch_size,
@@ -374,6 +387,23 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
         }
     }
 
+    Ok(())
+}
+
+async fn prepare_vhsm_for_kms(
+    state: &AppState,
+    audit_repo: &PgAuditRepository,
+    hsm_socket_path: &str,
+) -> anyhow::Result<()> {
+    wait_for_vhsm_keyring_loaded(hsm_socket_path)
+        .await
+        .context("vHSM has not restored the signed keyring; inspect `make dev-status` and run `make unlock-dev`")?;
+    record_unlogged_master_key_activations(state, audit_repo, hsm_socket_path)
+        .await
+        .context("Could not reconcile master-key activation audit or authorize the signed manifest")?;
+    wait_for_vhsm_unsealed(hsm_socket_path)
+        .await
+        .context("vHSM is not authorized for cryptographic operations")?;
     Ok(())
 }
 
@@ -470,7 +500,7 @@ async fn record_unlogged_master_key_activations(
         })
         .to_string();
         audit_repo
-            .record(AuditLog::new(
+            .record_once(AuditLog::new(
                 uuid::Uuid::now_v7(),
                 ServiceId("kms-ceremony-cli".to_string()),
                 ServiceId("keyring".to_string()),

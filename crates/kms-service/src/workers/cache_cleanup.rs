@@ -54,7 +54,7 @@ pub async fn run_cache_cleanup<K>(
                     }
                     let cached = key_cache.key_versions_snapshot();
                     let audit_marker = sqlx::query_as::<_, (chrono::DateTime<chrono::Utc>, uuid::Uuid)>(
-                        "SELECT created_at, id FROM audit_logs WHERE action IN ('MasterKeyActivated', 'RewrapKeys', 'KeyRotated', 'GenerateKey', 'KeyRevoked', 'KeyExpired') ORDER BY created_at DESC, id DESC LIMIT 1",
+                        "SELECT created_at, id FROM audit_logs WHERE action IN ('MasterKeyActivated', 'RewrapKeys', 'KeyRotated', 'GenerateKey', 'KeyRevoked', 'KeyExpired') ORDER BY sequence DESC LIMIT 1",
                     )
                     .fetch_optional(&db)
                     .await;
