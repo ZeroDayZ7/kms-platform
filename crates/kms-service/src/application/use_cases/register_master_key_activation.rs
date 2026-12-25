@@ -107,9 +107,19 @@ where
                 "Unsupported ceremony operation".into(),
             ));
         }
-        if input.details.status.as_deref().unwrap_or("SUCCESS") != "SUCCESS" {
+        if input.details.ceremony_id != Some(input.ceremony_id) {
+            return Err(AppError::ValidationError(
+                "Ceremony ID is missing or does not match the activation request".into(),
+            ));
+        }
+        if input.details.status.as_deref() != Some("SUCCESS") {
             return Err(AppError::ValidationError(
                 "Invalid ceremony event status".into(),
+            ));
+        }
+        if input.details.algorithm.as_deref() != Some("AES-256-GCM") {
+            return Err(AppError::ValidationError(
+                "Invalid master key activation algorithm".into(),
             ));
         }
         let declared_master_key_version = input
@@ -123,7 +133,7 @@ where
             .ok_or_else(|| {
                 AppError::ValidationError("Invalid Master Key activation metadata".into())
             })?;
-        let active_master_key_version = self.crypto_service.current_master_key_version().await?;
+        let active_master_key_version = self.crypto_service.restored_master_key_version().await?;
         if declared_master_key_version != active_master_key_version {
             return Err(AppError::Conflict(
                 "Master Key activation state mismatch".into(),
@@ -132,19 +142,12 @@ where
 
         let metadata = serde_json::to_string(&input.details)
             .map_err(|_| AppError::SerializationError("Invalid ceremony payload".into()))?;
-        let algorithm = input
-            .details
-            .algorithm
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or("ECDSA_P256")
-            .to_string();
         let already_recorded = !self
             .repository
             .record_master_key_activation_once(MasterKeyActivationRecord {
                 id: Uuid::now_v7(),
                 caller_service: input.caller_service.0,
-                algorithm,
+                algorithm: "AES256GCM".to_string(),
                 operation_id: input.ceremony_id.to_string(),
                 metadata,
                 created_at: chrono::Utc::now(),
@@ -180,6 +183,7 @@ mod tests {
     struct MemoryAuditRepository {
         audit_logs: Mutex<Vec<AuditLog>>,
         activations: Mutex<Vec<MasterKeyActivationRecord>>,
+        fail_activation: bool,
     }
 
     #[async_trait]
@@ -196,6 +200,11 @@ mod tests {
             &self,
             record: MasterKeyActivationRecord,
         ) -> AppResult<bool> {
+            if self.fail_activation {
+                return Err(AppError::database_error(
+                    "simulated activation audit failure",
+                ));
+            }
             let mut records = self.activations.lock().unwrap();
             if records
                 .iter()
@@ -243,6 +252,11 @@ mod tests {
             unreachable!("unused")
         }
         async fn current_master_key_version(&self) -> AppResult<i32> {
+            Err(AppError::Internal(
+                "activation should not require an authorized vHSM".into(),
+            ))
+        }
+        async fn restored_master_key_version(&self) -> AppResult<i32> {
             Ok(self.master_key_version)
         }
     }
@@ -288,8 +302,8 @@ mod tests {
             details: MasterKeyActivationDetails {
                 operation: "MasterKeyActivated".into(),
                 ceremony_id: Some(ceremony_id),
-                algorithm: None,
-                status: None,
+                algorithm: Some("AES-256-GCM".into()),
+                status: Some("SUCCESS".into()),
                 metadata: Some(serde_json::json!({"key_version": key_version})),
             },
         }
@@ -318,6 +332,43 @@ mod tests {
             use_case.execute(input(Uuid::now_v7(), 8)).await,
             Err(AppError::Conflict(_))
         ));
+        assert!(repository.activations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_requires_matching_ceremony_id_and_explicit_event_metadata() {
+        let repository = Arc::new(MemoryAuditRepository::default());
+        let use_case = use_case(repository.clone(), true);
+        let ceremony_id = Uuid::now_v7();
+
+        let mut missing_id = input(ceremony_id, 7);
+        missing_id.details.ceremony_id = None;
+        assert!(matches!(
+            use_case.execute(missing_id).await,
+            Err(AppError::ValidationError(_))
+        ));
+
+        let mut mismatched_id = input(ceremony_id, 7);
+        mismatched_id.details.ceremony_id = Some(Uuid::now_v7());
+        assert!(matches!(
+            use_case.execute(mismatched_id).await,
+            Err(AppError::ValidationError(_))
+        ));
+
+        let mut missing_status = input(ceremony_id, 7);
+        missing_status.details.status = None;
+        assert!(matches!(
+            use_case.execute(missing_status).await,
+            Err(AppError::ValidationError(_))
+        ));
+
+        let mut wrong_algorithm = input(ceremony_id, 7);
+        wrong_algorithm.details.algorithm = Some("ECDSA_P256".into());
+        assert!(matches!(
+            use_case.execute(wrong_algorithm).await,
+            Err(AppError::ValidationError(_))
+        ));
+
         assert!(repository.activations.lock().unwrap().is_empty());
     }
 
@@ -351,5 +402,36 @@ mod tests {
         assert_eq!(metadata["ceremony_id"], ceremony_id.to_string());
         assert_eq!(metadata["metadata"]["key_version"], 7);
         assert_eq!(notifier.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn audit_repository_failure_is_propagated_without_cache_invalidation() {
+        let repository = Arc::new(MemoryAuditRepository {
+            fail_activation: true,
+            ..MemoryAuditRepository::default()
+        });
+        let notifier = Arc::new(RecordingNotifier::default());
+        let mut acl = CompiledAcl::default();
+        acl.actions.insert(
+            "activator".into(),
+            [ControlAction::MasterKeyActivate].into_iter().collect(),
+        );
+        let use_case = RegisterMasterKeyActivationUseCase::new(
+            repository,
+            Arc::new(AuditService::new(
+                Arc::new(MemoryAuditRepository::default()),
+            )),
+            Arc::new(FixedCrypto {
+                master_key_version: 7,
+            }),
+            notifier.clone(),
+            Arc::new(acl),
+        );
+
+        assert!(matches!(
+            use_case.execute(input(Uuid::now_v7(), 7)).await,
+            Err(AppError::DatabaseError(_, _))
+        ));
+        assert_eq!(notifier.0.load(Ordering::SeqCst), 0);
     }
 }

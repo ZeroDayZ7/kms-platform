@@ -158,6 +158,27 @@ impl VhsmClient {
         }
     }
 
+    /// Reads the active version after vHSM has restored a keyring but before
+    /// `AuthorizeKeyringOperations` enables cryptographic requests.
+    pub async fn restored_keyring_version(&self) -> AppResult<u32> {
+        match self.send_request(&HsmRequest::Status).await? {
+            HsmResponse::StatusInfo {
+                keyring_loaded: true,
+                active_key_version,
+                ..
+            } if active_key_version > 0 => Ok(active_key_version),
+            HsmResponse::StatusInfo { .. } => Err(AppError::crypto_error(
+                "vHSM has no restored active keyring",
+            )),
+            HsmResponse::Error { message, .. } => Err(AppError::crypto_error(format!(
+                "vHSM status error: {message}"
+            ))),
+            _ => Err(AppError::crypto_error(
+                "Unexpected vHSM response for restored keyring status",
+            )),
+        }
+    }
+
     pub async fn is_ready(&self) -> bool {
         let req = HsmRequest::Status;
         match self.send_request(&req).await {

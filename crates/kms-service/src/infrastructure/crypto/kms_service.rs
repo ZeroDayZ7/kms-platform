@@ -186,4 +186,9 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         let version = self.client.status().await?;
         Ok(version as i32)
     }
+
+    async fn restored_master_key_version(&self) -> AppResult<i32> {
+        let version = self.client.restored_keyring_version().await?;
+        Ok(version as i32)
+    }
 }

@@ -217,6 +217,12 @@ pub trait KmsCryptoService: Send + Sync {
     ) -> AppResult<Vec<u8>>;
     //#region current_master_key_version
     async fn current_master_key_version(&self) -> AppResult<i32>;
+
+    /// Returns the version of a restored keyring even before KMS has authorized cryptographic
+    /// operations. Implementations must still require an actual, loaded keyring.
+    async fn restored_master_key_version(&self) -> AppResult<i32> {
+        self.current_master_key_version().await
+    }
 }
 
 #[cfg(test)]

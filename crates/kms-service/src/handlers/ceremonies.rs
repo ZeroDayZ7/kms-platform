@@ -21,7 +21,7 @@ pub async fn register_ceremony_handler(
     AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<CeremonyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let ceremony_id = payload.ceremony_id.unwrap_or_else(Uuid::now_v7);
+    let ceremony_id = required_ceremony_id(payload.ceremony_id)?;
     let details = MasterKeyActivationDetails {
         operation: payload.operation,
         ceremony_id: payload.ceremony_id,
@@ -51,6 +51,15 @@ pub async fn register_ceremony_handler(
     Ok(Json(response))
 }
 
+fn required_ceremony_id(ceremony_id: Option<Uuid>) -> Result<Uuid, (StatusCode, String)> {
+    ceremony_id.ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            "ceremony_id is required for an activation audit".into(),
+        )
+    })
+}
+
 fn map_activation_error(error: AppError) -> (StatusCode, String) {
     match error {
         AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
@@ -63,6 +72,10 @@ fn map_activation_error(error: AppError) -> (StatusCode, String) {
             "Master Key activation state mismatch".into(),
         ),
         AppError::HsmError(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Master Key state unavailable".into(),
+        ),
+        AppError::CryptoError(_, _) | AppError::RuntimeError(_) => (
             StatusCode::SERVICE_UNAVAILABLE,
             "Master Key state unavailable".into(),
         ),
@@ -91,6 +104,27 @@ mod tests {
         assert_eq!(
             map_activation_error(AppError::database_error("unavailable")).0,
             StatusCode::INTERNAL_SERVER_ERROR
+        );
+        assert_eq!(
+            map_activation_error(AppError::crypto_error("vHSM is not ready")).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            map_activation_error(AppError::RuntimeError("vHSM timeout".into())).0,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[test]
+    fn activation_requires_a_ceremony_id_in_the_transport_request() {
+        assert_eq!(
+            required_ceremony_id(None).unwrap_err().0,
+            StatusCode::BAD_REQUEST
+        );
+        let ceremony_id = Uuid::now_v7();
+        assert_eq!(
+            required_ceremony_id(Some(ceremony_id)).unwrap(),
+            ceremony_id
         );
     }
 }
