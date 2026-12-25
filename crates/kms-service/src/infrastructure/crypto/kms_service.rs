@@ -7,12 +7,13 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
     domain::crypto::{
-        EncryptedPrivateKey, GeneratedDataKey, KeyAlgorithm,
+        EncryptedEnvelope, GeneratedDataKey, KeyAlgorithm,
         KmsCryptoService as KmsCryptoServiceTrait, RawKeyPair, SecretBytes,
     },
     errors::{AppError, AppResult},
     infrastructure::crypto::vhsm_client::VhsmClient,
 };
+use kms_core::crypto::envelope::CiphertextContext;
 
 pub struct VhsmCryptoService {
     client: Arc<VhsmClient>,
@@ -33,8 +34,12 @@ impl VhsmCryptoService {
         Ok((credential_id, password_b64, wrapped, key_version as i32))
     }
 
-    pub async fn decrypt_bytes(&self, ciphertext: &[u8]) -> AppResult<Vec<u8>> {
-        let plaintext = self.client.decrypt(ciphertext).await?;
+    pub async fn decrypt_bytes(
+        &self,
+        ciphertext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<Vec<u8>> {
+        let plaintext = self.client.decrypt(ciphertext, context).await?;
         Ok(plaintext)
     }
 }
@@ -93,7 +98,11 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         })
     }
 
-    async fn generate_data_key(&self, algorithm: KeyAlgorithm) -> AppResult<GeneratedDataKey> {
+    async fn generate_data_key(
+        &self,
+        algorithm: KeyAlgorithm,
+        context: CiphertextContext,
+    ) -> AppResult<GeneratedDataKey> {
         if algorithm != KeyAlgorithm::AES256GCM {
             return Err(AppError::ValidationError(
                 "Only AES256GCM is supported for GenerateDataKey".to_string(),
@@ -108,7 +117,7 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         let plaintext = SecretBytes::new(key_bytes.to_vec());
         let (wrapped, version) = self
             .client
-            .encrypt_with_version(plaintext.as_bytes())
+            .encrypt_with_version(plaintext.as_bytes(), context)
             .await?;
 
         Ok(GeneratedDataKey {
@@ -119,20 +128,32 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         })
     }
 
-    async fn encrypt_private_key(&self, private_key: &[u8]) -> AppResult<EncryptedPrivateKey> {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<EncryptedEnvelope> {
         let (ciphertext, master_key_version) =
-            self.client.encrypt_with_version(private_key).await?;
+            self.client.encrypt_with_version(plaintext, context).await?;
 
-        Ok(EncryptedPrivateKey {
+        Ok(EncryptedEnvelope {
             ciphertext,
             master_key_version,
         })
     }
 
-    async fn decrypt_private_key(&self, encrypted: &EncryptedPrivateKey) -> AppResult<Vec<u8>> {
+    async fn decrypt(
+        &self,
+        encrypted: &EncryptedEnvelope,
+        context: CiphertextContext,
+    ) -> AppResult<Vec<u8>> {
         let (plaintext, decrypted_version) = self
             .client
-            .decrypt_with_version(&encrypted.ciphertext, Some(encrypted.master_key_version))
+            .decrypt_with_version(
+                &encrypted.ciphertext,
+                Some(encrypted.master_key_version),
+                context,
+            )
             .await?;
         if decrypted_version != encrypted.master_key_version {
             return Err(AppError::crypto_error(

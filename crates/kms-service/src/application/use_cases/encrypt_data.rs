@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use serde_json::json;
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        crypto::{EncryptedPrivateKey, KmsCryptoService},
+        crypto::{EncryptedEnvelope, KmsCryptoService},
         keys::models::ServiceId,
     },
     errors::AppResult,
@@ -53,7 +54,7 @@ where
         &self,
         ctx: &RequestContext,
         input: EncryptDataInput,
-    ) -> AppResult<EncryptedPrivateKey> {
+    ) -> AppResult<EncryptedEnvelope> {
         if ctx.actor_id != input.caller_service
             || !authorize_crypto_operation(
                 &self.acl_policy,
@@ -73,7 +74,14 @@ where
             return Err(crate::errors::AppError::Forbidden);
         }
 
-        match self.crypto.encrypt_private_key(&input.plaintext).await {
+        let context = CiphertextContext::new(
+            EncryptionPurpose::ApplicationData,
+            format!(
+                "caller:{}:target:{}",
+                input.caller_service.0, input.target_service.0
+            ),
+        );
+        match self.crypto.encrypt(&input.plaintext, context).await {
             Ok(data) => {
                 self.audit_service
                     .record_success_for_target(

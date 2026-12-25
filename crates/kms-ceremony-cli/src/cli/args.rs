@@ -141,7 +141,7 @@ pub enum Commands {
         plaintext: String,
     },
 
-    /// Odszyfrowuje szyfrogram (zawierający 12-bajtowy nonce na początku)
+    /// Odszyfrowuje uwierzytelniony szyfrogram VKMS
     Decrypt {
         #[arg(
             short,
@@ -151,7 +151,7 @@ pub enum Commands {
         )]
         socket_path: String,
 
-        #[arg(short, long, help = "Szyfrogram w formacie HEX (Nonce + Ciphertext)")]
+        #[arg(short, long, help = "Szyfrogram VKMS w formacie HEX")]
         ciphertext_hex: String,
     },
 

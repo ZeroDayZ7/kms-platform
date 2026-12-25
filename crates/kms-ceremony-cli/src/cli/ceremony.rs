@@ -7,6 +7,9 @@ use zeroize::{Zeroize, Zeroizing};
 
 use kms_core::{
     crypto::aes::{decrypt_bytes_with_password, encrypt_bytes_with_password},
+    crypto::envelope::{
+        CiphertextContext, ENVELOPE_FORMAT_NAME, EncryptionPurpose, EnvelopeMetadata,
+    },
     hsm::{
         client::send_hsm_request,
         protocol::{HsmRequest, HsmResponse, MasterKeyShares},
@@ -18,6 +21,17 @@ use crate::storage::files::{
     ShareFileRecord, load_keyring_manifest, load_share_directory, write_activation_manifest,
     write_keyring_manifest, write_share_file,
 };
+
+fn share_envelope_metadata(record: &ShareFileRecord) -> EnvelopeMetadata {
+    EnvelopeMetadata::new(
+        "ceremony-share-password",
+        record.master_key_version,
+        CiphertextContext::new(
+            EncryptionPurpose::CeremonyShare,
+            format!("ceremony:{}:share:{}", record.ceremony_id, record.index),
+        ),
+    )
+}
 
 #[derive(Default)]
 struct SecretShareStrings(Vec<(u8, String)>);
@@ -195,7 +209,15 @@ async fn persist_verify_and_commit_pending(
         if *password != *confirm {
             bail!("Share passwords do not match.");
         }
-        let container = encrypt_bytes_with_password(&password, raw_share.as_bytes())?;
+        let metadata = EnvelopeMetadata::new(
+            "ceremony-share-password",
+            version,
+            CiphertextContext::new(
+                EncryptionPurpose::CeremonyShare,
+                format!("ceremony:{ceremony_id}:share:{index}"),
+            ),
+        );
+        let container = encrypt_bytes_with_password(&password, raw_share.as_bytes(), &metadata)?;
         let path = write_share_file(
             share_dir,
             version,
@@ -225,9 +247,12 @@ async fn persist_verify_and_commit_pending(
         let password = passwords
             .get(&record.index)
             .ok_or_else(|| anyhow::anyhow!("Unexpected stored share index {}", record.index))?;
-        let bytes = decrypt_bytes_with_password(password, &record.container)?;
-        let share =
-            Zeroizing::new(String::from_utf8(bytes).context("Stored share is not valid UTF-8")?);
+        let metadata = share_envelope_metadata(record);
+        let mut bytes = decrypt_bytes_with_password(password, &record.container, &metadata)?;
+        let share = Zeroizing::new(
+            String::from_utf8(std::mem::take(&mut *bytes))
+                .context("Stored share is not valid UTF-8")?,
+        );
         persisted_shares.0.push((record.index, share.to_string()));
     }
     if persisted_shares.0.len() != total_shares as usize {
@@ -650,7 +675,7 @@ fn version_metadata(
         ceremony_id,
         threshold,
         total_shares,
-        wrapped_key_format: "VKMS-v2".into(),
+        wrapped_key_format: ENVELOPE_FORMAT_NAME.into(),
     }
 }
 
@@ -708,15 +733,19 @@ pub(crate) async fn recover_all_manifest_shares(
                     .allow_empty_password(false)
                     .interact()?,
             );
-            let bytes =
-                decrypt_bytes_with_password(&password, &record.container).with_context(|| {
-                    format!(
-                        "Could not decrypt share {} for version {}",
-                        record.index, metadata.key_version
-                    )
-                })?;
-            let share =
-                Zeroizing::new(String::from_utf8(bytes).context("Decrypted share is not UTF-8")?);
+            let share_metadata = share_envelope_metadata(record);
+            let mut bytes =
+                decrypt_bytes_with_password(&password, &record.container, &share_metadata)
+                    .with_context(|| {
+                        format!(
+                            "Could not decrypt share {} for version {}",
+                            record.index, metadata.key_version
+                        )
+                    })?;
+            let share = Zeroizing::new(
+                String::from_utf8(std::mem::take(&mut *bytes))
+                    .context("Decrypted share is not UTF-8")?,
+            );
             shares.0.push((record.index, share.to_string()));
             if shares.0.len() == metadata.threshold as usize {
                 break;

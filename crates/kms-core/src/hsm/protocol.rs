@@ -1,3 +1,4 @@
+use crate::crypto::envelope::CiphertextContext;
 use crate::keyring_manifest::KeyringManifest;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -120,11 +121,13 @@ pub enum HsmRequest {
     Encrypt {
         key_id: String,
         key_version: Option<u32>,
+        context: CiphertextContext,
         plaintext: Vec<u8>,
     },
     Decrypt {
         key_id: String,
         key_version: Option<u32>,
+        context: CiphertextContext,
         ciphertext: Vec<u8>,
     },
 }

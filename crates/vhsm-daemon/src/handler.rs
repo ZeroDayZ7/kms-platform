@@ -7,6 +7,10 @@ use tokio::sync::RwLock;
 #[cfg(any(unix, test))]
 use crate::state::{PendingMasterKey, PreparedMasterKeyring};
 #[cfg(any(unix, test))]
+use kms_core::crypto::envelope::{
+    CiphertextContext, ENVELOPE_FORMAT_NAME, EncryptionPurpose, EnvelopeMetadata,
+};
+#[cfg(any(unix, test))]
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 #[cfg(any(unix, test))]
 use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
@@ -329,7 +333,7 @@ fn reconstruct_manifest_keyring(
             || metadata.total_shares < metadata.threshold
             || metadata.algorithm_id != "AES-256-GCM"
             || metadata.key_purpose != "master_key"
-            || metadata.wrapped_key_format != "VKMS-v2"
+            || metadata.wrapped_key_format != ENVELOPE_FORMAT_NAME
             || metadata.parameters.get("key_bits").map(String::as_str) != Some("256")
             || metadata.parameters.get("nonce_bits").map(String::as_str) != Some("96")
             || metadata.parameters.get("tag_bits").map(String::as_str) != Some("128")
@@ -1081,12 +1085,14 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             use rand::RngCore;
             rand::rngs::OsRng.fill_bytes(kek.as_mut());
 
-            let wrapped_kek = match crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
+            let kek_version = 1u32;
+            let metadata = EnvelopeMetadata::new(
+                "master_key",
                 root_key_version,
-                "wrapped-kek",
-                kek.as_ref(),
-            ) {
+                CiphertextContext::new(EncryptionPurpose::WrappedKek, format!("kek:{kek_version}")),
+            );
+            let wrapped_kek = match crypto::encrypt_key(root_key.as_ref(), &metadata, kek.as_ref())
+            {
                 Ok(value) => value,
                 Err(msg) => {
                     return HsmResponse::Error {
@@ -1096,7 +1102,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 }
             };
 
-            let kek_version = 1u32;
             HsmResponse::KekGenerated {
                 wrapped_kek,
                 kek_version,
@@ -1111,11 +1116,20 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             algorithm,
         } => {
             let guard = state.read().await;
-            let wrapped_kek_version = match crypto::version_from_envelope(&wrapped_kek) {
-                Ok(version) => version,
+            let wrapped_kek_metadata = match crypto::inspect_key_envelope(&wrapped_kek) {
+                Ok(metadata) => metadata,
                 Err(message) => return HsmResponse::Error { code: 422, message },
             };
-            let root_key = match guard.master_key_for_version(wrapped_kek_version) {
+            if wrapped_kek_metadata.key_id != "master_key"
+                || wrapped_kek_metadata.context
+                    != CiphertextContext::new(EncryptionPurpose::WrappedKek, "kek:1")
+            {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Ciphertext is not a wrapped KEK envelope".into(),
+                };
+            }
+            let root_key = match guard.master_key_for_version(wrapped_kek_metadata.key_version) {
                 Some(key) => key,
                 None => {
                     return HsmResponse::Error {
@@ -1126,7 +1140,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 }
             };
 
-            let root_key_version = guard.active_key_version;
+            let root_key_version = wrapped_kek_metadata.key_version;
             let expected_kek_version = 1u32;
             if let Some(requested_version) = kek_version
                 && requested_version != expected_kek_version
@@ -1146,26 +1160,27 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            let kek = match crypto::decrypt_versioned_bytes(
-                root_key.as_ref(),
-                Some(wrapped_kek_version),
-                "wrapped-kek",
-                &wrapped_kek,
-            ) {
-                Ok((value, _)) => value,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: format!("Failed to unwrap KEK: {msg}"),
-                    };
-                }
-            };
+            let kek =
+                match crypto::decrypt_key(root_key.as_ref(), &wrapped_kek_metadata, &wrapped_kek) {
+                    Ok(value) => value,
+                    Err(msg) => {
+                        return HsmResponse::Error {
+                            code: 500,
+                            message: format!("Failed to unwrap KEK: {msg}"),
+                        };
+                    }
+                };
 
             let mut dek = Zeroizing::new([0u8; 32]);
             use rand::RngCore;
             rand::rngs::OsRng.fill_bytes(dek.as_mut());
 
-            let wrapped_dek = match crypto::encrypt_bytes(kek.as_ref(), dek.as_ref()) {
+            let dek_metadata = EnvelopeMetadata::new(
+                format!("kek:{expected_kek_version}"),
+                expected_kek_version,
+                CiphertextContext::new(EncryptionPurpose::WrappedDek, "generated-data-key"),
+            );
+            let wrapped_dek = match crypto::encrypt_key(kek.as_ref(), &dek_metadata, dek.as_ref()) {
                 Ok(value) => value,
                 Err(msg) => {
                     return HsmResponse::Error {
@@ -1235,10 +1250,14 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             };
             let version = guard2.active_key_version;
 
-            let encrypted_private_key = match crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
+            let metadata = EnvelopeMetadata::new(
+                "master_key",
                 version,
-                &format!("root-ca:{ca_tag}"),
+                CiphertextContext::new(EncryptionPurpose::RootCaPrivateKey, format!("ca:{ca_tag}")),
+            );
+            let encrypted_private_key = match crypto::encrypt_key(
+                root_key.as_ref(),
+                &metadata,
                 cert_private_vec.as_ref(),
             ) {
                 Ok(v) => v,
@@ -1264,12 +1283,26 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             encrypted_private_key,
         } => {
             // Ensure unsealed
-            let blob_version = match crypto::version_from_envelope(&encrypted_private_key) {
-                Ok(version) => version,
+            let metadata = match crypto::inspect_key_envelope(&encrypted_private_key) {
+                Ok(metadata) => metadata,
                 Err(message) => return HsmResponse::Error { code: 422, message },
             };
+            if metadata.key_id != "master_key"
+                || metadata.context
+                    != CiphertextContext::new(
+                        EncryptionPurpose::RootCaPrivateKey,
+                        format!("ca:{ca_tag}"),
+                    )
+            {
+                return HsmResponse::Error {
+                    code: 422,
+                    message:
+                        "Ciphertext is not a wrapped Root CA private-key envelope for this CA tag"
+                            .into(),
+                };
+            }
             let guard = state.read().await;
-            let root_key = match guard.master_key_for_version(blob_version) {
+            let root_key = match guard.master_key_for_version(metadata.key_version) {
                 Some(key) => key,
                 None => {
                     return HsmResponse::Error {
@@ -1281,20 +1314,16 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             };
 
             // Decrypt the encrypted_private_key into RAM (Zeroizing)
-            let decrypted = match crypto::decrypt_versioned_bytes(
-                root_key.as_ref(),
-                Some(blob_version),
-                &format!("root-ca:{ca_tag}"),
-                &encrypted_private_key,
-            ) {
-                Ok((z, _)) => z,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 422,
-                        message: format!("Failed to decrypt provided CA blob: {}", msg),
-                    };
-                }
-            };
+            let decrypted =
+                match crypto::decrypt_key(root_key.as_ref(), &metadata, &encrypted_private_key) {
+                    Ok(z) => z,
+                    Err(msg) => {
+                        return HsmResponse::Error {
+                            code: 422,
+                            message: format!("Failed to decrypt provided CA blob: {}", msg),
+                        };
+                    }
+                };
 
             // Store loaded key in state.active_ca_keys
             drop(guard);
@@ -1409,21 +1438,25 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             rand::rngs::OsRng.fill_bytes(password_bytes.as_mut());
 
             // Encrypt (wrap) the raw password bytes with the root key
-            let wrapped = match crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
+            let metadata = EnvelopeMetadata::new(
+                "master_key",
                 key_version,
-                &format!("credential:{credential_id}"),
-                password_bytes.as_ref(),
-            ) {
-                Ok(v) => v,
-                Err(msg) => {
-                    // ensure zeroize of password happens automatically
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
+                CiphertextContext::new(
+                    EncryptionPurpose::CredentialPassword,
+                    format!("credential:{credential_id}"),
+                ),
+            );
+            let wrapped =
+                match crypto::encrypt_key(root_key.as_ref(), &metadata, password_bytes.as_ref()) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        // ensure zeroize of password happens automatically
+                        return HsmResponse::Error {
+                            code: 500,
+                            message: msg,
+                        };
+                    }
+                };
 
             // Convert password to a safe string representation (base64) for transport
             let password_b64 = BASE64_STANDARD.encode(&password_bytes[..]);
@@ -1439,6 +1472,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
         HsmRequest::Encrypt {
             key_id,
             key_version,
+            context,
             plaintext,
         } => {
             if key_id != "master_key" {
@@ -1473,12 +1507,8 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             }
 
             let version = guard.active_key_version;
-            let res = crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
-                guard.active_key_version,
-                &key_id,
-                plaintext.as_ref(),
-            );
+            let metadata = EnvelopeMetadata::new(key_id, guard.active_key_version, context);
+            let res = crypto::encrypt_key(root_key.as_ref(), &metadata, plaintext.as_ref());
 
             match res {
                 Ok(ciphertext) => HsmResponse::Encrypted {
@@ -1527,10 +1557,14 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             let (cert_private_bytes, cert_public_key, cert_pem) = cert_material;
             let cert_private_vec = Zeroizing::new(cert_private_bytes);
 
-            let wrapped = match crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
+            let metadata = EnvelopeMetadata::new(
+                "master_key",
                 guard.active_key_version,
-                "root-ca:root",
+                CiphertextContext::new(EncryptionPurpose::RootCaPrivateKey, "ca:root"),
+            );
+            let wrapped = match crypto::encrypt_key(
+                root_key.as_ref(),
+                &metadata,
                 cert_private_vec.as_ref(),
             ) {
                 Ok(v) => v,
@@ -1556,6 +1590,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
         HsmRequest::Decrypt {
             key_id,
             key_version,
+            context,
             ciphertext,
         } => {
             if key_id != "master_key" {
@@ -1565,10 +1600,18 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            let version = match crypto::version_from_envelope(&ciphertext) {
-                Ok(version) => version,
+            let metadata = match crypto::inspect_key_envelope(&ciphertext) {
+                Ok(metadata) => metadata,
                 Err(message) => return HsmResponse::Error { code: 422, message },
             };
+            if metadata.key_id != key_id || metadata.context != context {
+                return HsmResponse::Error {
+                    code: 422,
+                    message: "Ciphertext envelope purpose or binding does not match the request"
+                        .into(),
+                };
+            }
+            let version = metadata.key_version;
             if key_version.is_some_and(|requested| requested != version) {
                 return HsmResponse::Error {
                     code: 409,
@@ -1584,15 +1627,10 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                     message: format!("Master key version {version} is not loaded"),
                 };
             };
-            let res = crypto::decrypt_versioned_bytes(
-                root_key.as_ref(),
-                Some(version),
-                &key_id,
-                &ciphertext,
-            );
+            let res = crypto::decrypt_key(root_key.as_ref(), &metadata, &ciphertext);
 
             match res {
-                Ok((plaintext, _)) => {
+                Ok(plaintext) => {
                     // Boundary conversion: protocol response needs Vec<u8> for JSON serialization,
                     // while secret material remains protected by Zeroizing inside vHSM until here.
                     HsmResponse::Decrypted {
@@ -1680,17 +1718,22 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
 
 #[cfg(test)]
 mod tests {
-    use super::handle_request;
+    use super::{ENVELOPE_FORMAT_NAME, handle_request};
     use crate::handler::BASE64_STANDARD;
     use crate::handler::crypto;
     use crate::state::VhsmState;
     use base64::Engine;
+    use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
     use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
     use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus, MasterKeyVersionMetadata};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use zeroize::Zeroizing;
+
+    fn test_ciphertext_context() -> CiphertextContext {
+        CiphertextContext::new(EncryptionPurpose::ApplicationData, "vhsm-test")
+    }
 
     async fn run_ceremony(
         state: Arc<RwLock<VhsmState>>,
@@ -1750,7 +1793,7 @@ mod tests {
             ceremony_id,
             threshold: 2,
             total_shares: 3,
-            wrapped_key_format: "VKMS-v2".into(),
+            wrapped_key_format: ENVELOPE_FORMAT_NAME.into(),
         };
         let mut pending_manifest = prior.unwrap_or_else(|| KeyringManifest {
             format_version: 1,
@@ -1867,6 +1910,7 @@ mod tests {
             HsmRequest::Encrypt {
                 key_id: "master_key".into(),
                 key_version: None,
+                context: test_ciphertext_context(),
                 plaintext: b"wrapped by v1".to_vec(),
             },
             state.clone(),
@@ -1895,6 +1939,7 @@ mod tests {
             HsmRequest::Encrypt {
                 key_id: "master_key".into(),
                 key_version: None,
+                context: test_ciphertext_context(),
                 plaintext: b"wrapped by v2".to_vec(),
             },
             state.clone(),
@@ -1919,6 +1964,7 @@ mod tests {
                 HsmRequest::Decrypt {
                     key_id: "master_key".into(),
                     key_version: Some(expected_version),
+                    context: test_ciphertext_context(),
                     ciphertext: ciphertext.clone(),
                 },
                 state.clone(),
@@ -1967,6 +2013,7 @@ mod tests {
             HsmRequest::Decrypt {
                 key_id: "master_key".into(),
                 key_version: Some(1),
+                context: test_ciphertext_context(),
                 ciphertext: old_ciphertext,
             },
             restore_state,
@@ -2009,6 +2056,7 @@ mod tests {
             HsmRequest::Encrypt {
                 key_id: "master_key".into(),
                 key_version: None,
+                context: test_ciphertext_context(),
                 plaintext: b"no active key".to_vec(),
             },
             state.clone(),
@@ -2087,7 +2135,7 @@ mod tests {
                 ceremony_id,
                 threshold: 2,
                 total_shares: 3,
-                wrapped_key_format: "VKMS-v2".into(),
+                wrapped_key_format: ENVELOPE_FORMAT_NAME.into(),
             }],
             integrity: None,
         };
@@ -2324,6 +2372,7 @@ mod tests {
             HsmRequest::Encrypt {
                 key_id: "master_key".to_string(),
                 key_version: None,
+                context: test_ciphertext_context(),
                 plaintext: b"hello".to_vec(),
             },
             state,
@@ -2388,14 +2437,16 @@ mod tests {
                 // Now decrypt encrypted_private_key using master key and verify the keypair math
                 let guard = state.read().await;
                 let root = guard.master_key.as_ref().unwrap();
-                let (decrypted, version) = crypto::decrypt_versioned_bytes(
-                    root.as_ref(),
-                    Some(42),
-                    "root-ca:root",
-                    &encrypted_private_key,
-                )
-                .expect("decrypt should succeed");
-                assert_eq!(version, 42);
+                let metadata =
+                    crypto::inspect_key_envelope(&encrypted_private_key).expect("inspect envelope");
+                assert_eq!(metadata.key_version, 42);
+                assert_eq!(
+                    metadata.context.purpose,
+                    EncryptionPurpose::RootCaPrivateKey
+                );
+                let decrypted =
+                    crypto::decrypt_key(root.as_ref(), &metadata, &encrypted_private_key)
+                        .expect("decrypt should succeed");
 
                 // Reconstruct SigningKey from bytes
                 use p256::EncodedPoint;
@@ -2479,6 +2530,7 @@ mod tests {
             HsmRequest::Encrypt {
                 key_id: "master_key".to_string(),
                 key_version: Some(2),
+                context: test_ciphertext_context(),
                 plaintext: b"hello".to_vec(),
             },
             state,
@@ -2566,6 +2618,11 @@ mod tests {
             } => {
                 assert_eq!(plaintext_dek.len(), 32);
                 assert!(!wrapped_dek.is_empty());
+                let metadata = crypto::inspect_key_envelope(&wrapped_dek)
+                    .expect("wrapped DEK is a canonical envelope");
+                assert_eq!(metadata.key_id, "kek:1");
+                assert_eq!(metadata.key_version, 1);
+                assert_eq!(metadata.context.purpose, EncryptionPurpose::WrappedDek);
                 assert_eq!(kek_version, 1);
                 assert_eq!(root_key_version, 5);
             }
@@ -2610,22 +2667,23 @@ mod tests {
                 // Decrypt wrapped_password using master key
                 let guard = state.read().await;
                 let root = guard.master_key.as_ref().unwrap();
-                let (decrypted, version) = crypto::decrypt_versioned_bytes(
-                    root.as_ref(),
-                    Some(11),
-                    &format!("credential:{credential_id}"),
-                    &wrapped_password,
-                )
-                .expect("decrypt should succeed");
-                assert_eq!(version, 11);
+                let metadata =
+                    crypto::inspect_key_envelope(&wrapped_password).expect("inspect envelope");
+                assert_eq!(metadata.key_version, 11);
+                assert_eq!(
+                    metadata.context.purpose,
+                    EncryptionPurpose::CredentialPassword
+                );
+                let decrypted = crypto::decrypt_key(root.as_ref(), &metadata, &wrapped_password)
+                    .expect("decrypt should succeed");
                 let dec_vec: &Vec<u8> = decrypted.as_ref();
                 assert_eq!(dec_vec.as_slice(), pwd_bytes.as_slice());
 
-                // V2 layout: fixed header + key identifier, then 12-byte nonce.
-                let nonce_start = 12 + format!("credential:{credential_id}").len();
-                assert!(wrapped_password.len() > nonce_start + 12);
-                let nonce = &wrapped_password[nonce_start..nonce_start + 12];
-                assert!(nonce.iter().any(|b| *b != 0));
+                assert_eq!(metadata.key_id, "master_key");
+                assert_eq!(
+                    metadata.context.binding,
+                    format!("credential:{credential_id}")
+                );
             }
             other => panic!("unexpected response: {other:?}"),
         }

@@ -9,7 +9,7 @@ use chrono::Utc;
 use uuid::Uuid;
 
 use crate::domain::audit::models::AuditLog;
-use crate::domain::crypto::EncryptedPrivateKey;
+use crate::domain::crypto::EncryptedEnvelope;
 
 pub trait KeyRepository: Send + Sync {
     fn get_authoritative_master_key_version(
@@ -85,7 +85,7 @@ pub struct RewrapKeyUpdate {
     pub id: Uuid,
     pub expected_master_key_version: i32,
     pub expected_ciphertext: Vec<u8>,
-    pub encrypted: EncryptedPrivateKey,
+    pub encrypted: EncryptedEnvelope,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

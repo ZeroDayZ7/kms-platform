@@ -209,9 +209,7 @@ mod tests {
 
     fn test_container(ciphertext: &str) -> EncryptedContainer {
         EncryptedContainer {
-            salt: "salt".into(),
-            nonce: "nonce".into(),
-            ciphertext: ciphertext.into(),
+            envelope: ciphertext.as_bytes().to_vec(),
         }
     }
 
@@ -259,7 +257,7 @@ mod tests {
         assert_eq!(loaded.len(), 1);
 
         let mut record: ShareFileRecord = serde_json::from_slice(&original).expect("record JSON");
-        record.container.ciphertext = "tampered".into();
+        record.container.envelope = b"tampered".to_vec();
         assert!(validate_share_record(&record).is_err());
     }
 

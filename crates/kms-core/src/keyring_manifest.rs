@@ -102,6 +102,7 @@ impl KeyringManifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::envelope::ENVELOPE_FORMAT_NAME;
 
     #[test]
     fn manifest_mac_detects_tampering() {
@@ -119,7 +120,7 @@ mod tests {
                 ceremony_id: Uuid::new_v4(),
                 threshold: 2,
                 total_shares: 3,
-                wrapped_key_format: "VKMS-v2".into(),
+                wrapped_key_format: ENVELOPE_FORMAT_NAME.into(),
             }],
             integrity: None,
         };

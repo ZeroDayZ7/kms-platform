@@ -1,5 +1,6 @@
 //crates/kms-core/src/hsm/client.rs
 
+use crate::crypto::envelope::CiphertextContext;
 use crate::hsm::protocol::{HsmRequest, HsmResponse};
 use std::time::Duration;
 use thiserror::Error;
@@ -143,6 +144,7 @@ pub async fn encrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     plaintext: &[u8],
     timeout: Option<Duration>,
 ) -> HsmResult<Vec<u8>> {
@@ -150,6 +152,7 @@ pub async fn encrypt_via_hsm(
     let req = HsmRequest::Encrypt {
         key_id: key_id.to_string(),
         key_version,
+        context,
         plaintext: plaintext.to_vec(),
     };
 
@@ -176,6 +179,7 @@ pub async fn decrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     ciphertext: &[u8],
     timeout: Option<Duration>,
 ) -> HsmResult<Vec<u8>> {
@@ -183,6 +187,7 @@ pub async fn decrypt_via_hsm(
     let req = HsmRequest::Decrypt {
         key_id: key_id.to_string(),
         key_version,
+        context,
         ciphertext: ciphertext.to_vec(),
     };
 

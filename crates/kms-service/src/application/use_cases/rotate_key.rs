@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
 use crate::domain::audit::models::{AuditAction, AuditLog, AuditStatus, RequestContext};
 use crate::domain::audit::service::AuditService;
-use crate::domain::crypto::KmsCryptoService;
+use crate::domain::crypto::{KmsCryptoService, key_material_context};
 use crate::domain::keys::models::{
     KeyAlgorithm, KeyPairEntity, KeyStatus, RotationReason, ServiceId,
 };
@@ -108,7 +108,10 @@ where
 
         let encrypted_private_key = self
             .crypto_service
-            .encrypt_private_key(generated_pair.private_key_bytes.as_bytes())
+            .encrypt(
+                generated_pair.private_key_bytes.as_bytes(),
+                key_material_context(&input.service_id.0, input.algorithm, active_key.version + 1),
+            )
             .await?;
 
         let new_entity = KeyPairEntity {

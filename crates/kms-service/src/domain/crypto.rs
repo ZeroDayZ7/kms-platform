@@ -1,4 +1,5 @@
 use crate::errors::AppResult;
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -24,6 +25,26 @@ impl KeyAlgorithm {
     }
 }
 
+pub fn key_material_context(
+    service_id: &str,
+    algorithm: KeyAlgorithm,
+    key_version: u32,
+) -> CiphertextContext {
+    let purpose = match algorithm {
+        KeyAlgorithm::AES256GCM | KeyAlgorithm::HmacSha256 => EncryptionPurpose::SymmetricKey,
+        KeyAlgorithm::Ed25519 | KeyAlgorithm::X25519 | KeyAlgorithm::EcdsaP256 => {
+            EncryptionPurpose::AsymmetricPrivateKey
+        }
+    };
+    CiphertextContext::new(
+        purpose,
+        format!(
+            "service:{service_id}:algorithm:{}:key-version:{key_version}",
+            algorithm.as_str()
+        ),
+    )
+}
+
 impl fmt::Display for KeyAlgorithm {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -46,7 +67,7 @@ pub enum KeyPurpose {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncryptedPrivateKey {
+pub struct EncryptedEnvelope {
     pub ciphertext: Vec<u8>,
     pub master_key_version: i32,
 }
@@ -168,9 +189,21 @@ pub trait KmsCryptoService: Send + Sync {
     fn generate_x25519_keypair(&self) -> AppResult<RawKeyPair>;
     //#region generate_symmetric_key
     fn generate_symmetric_key(&self) -> AppResult<RawKeyPair>;
-    async fn generate_data_key(&self, algorithm: KeyAlgorithm) -> AppResult<GeneratedDataKey>;
-    async fn encrypt_private_key(&self, private_key: &[u8]) -> AppResult<EncryptedPrivateKey>;
-    async fn decrypt_private_key(&self, encrypted: &EncryptedPrivateKey) -> AppResult<Vec<u8>>;
+    async fn generate_data_key(
+        &self,
+        algorithm: KeyAlgorithm,
+        context: CiphertextContext,
+    ) -> AppResult<GeneratedDataKey>;
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<EncryptedEnvelope>;
+    async fn decrypt(
+        &self,
+        encrypted: &EncryptedEnvelope,
+        context: CiphertextContext,
+    ) -> AppResult<Vec<u8>>;
     //#region current_master_key_version
     async fn current_master_key_version(&self) -> AppResult<i32>;
 }

@@ -10,7 +10,7 @@ use crate::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, ServiceId},
             repository::KeyRepository,
@@ -170,7 +170,10 @@ where
         } else {
             let bytes = match self
                 .crypto_service
-                .decrypt_private_key(&key.encrypted_private_key)
+                .decrypt(
+                    &key.encrypted_private_key,
+                    key_material_context(&key.service_id.0, key.algorithm, key.version),
+                )
                 .await
             {
                 Ok(bytes) => bytes,

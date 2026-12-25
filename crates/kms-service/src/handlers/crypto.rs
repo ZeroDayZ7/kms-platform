@@ -1,12 +1,13 @@
 use crate::domain::{
     audit::models::RequestContext,
-    crypto::EncryptedPrivateKey,
+    crypto::EncryptedEnvelope,
     keys::models::{KeyAlgorithm, ServiceId},
 };
 use crate::errors::{AppError, AppResult};
 use crate::server::{extractors::authenticated_service::AuthenticatedService, state::AppState};
 use axum::{Json, extract::State};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
+use kms_core::crypto::envelope::EncryptionPurpose;
 use serde::{Deserialize, Serialize};
 
 //#region decode_base64_payload
@@ -41,6 +42,8 @@ pub struct DecryptRequest {
     #[serde(rename = "ciphertext")]
     pub ciphertext_b64: String,
     pub master_key_version: i32,
+    #[serde(default)]
+    pub purpose: EncryptionPurpose,
 }
 
 #[derive(Serialize)]
@@ -102,7 +105,7 @@ pub async fn decrypt_handler(
     Json(payload): Json<DecryptRequest>,
 ) -> AppResult<Json<DecryptResponse>> {
     let ciphertext = decode_base64_payload(&payload.ciphertext_b64, "ciphertext")?;
-    let payload_struct = EncryptedPrivateKey {
+    let payload_struct = EncryptedEnvelope {
         ciphertext,
         master_key_version: payload.master_key_version,
     };
@@ -122,6 +125,7 @@ pub async fn decrypt_handler(
             crate::application::use_cases::decrypt_data::DecryptDataInput {
                 caller_service,
                 target_service: payload.target_service,
+                purpose: payload.purpose,
                 encrypted: payload_struct,
             },
         )
@@ -187,5 +191,20 @@ mod tests {
         assert!(
             matches!(err, AppError::ValidationError(message) if message.starts_with("INVALID_BASE64_PAYLOAD"))
         );
+    }
+
+    #[test]
+    fn decrypt_request_defaults_to_application_data_and_accepts_wrapped_dek_explicitly() {
+        let legacy_shape: DecryptRequest = serde_json::from_str(
+            r#"{"target_service":"client-a","ciphertext":"AQ==","master_key_version":1}"#,
+        )
+        .expect("existing request shape remains valid");
+        assert_eq!(legacy_shape.purpose, EncryptionPurpose::ApplicationData);
+
+        let wrapped_dek: DecryptRequest = serde_json::from_str(
+            r#"{"target_service":"client-a","ciphertext":"AQ==","master_key_version":1,"purpose":"WrappedDek"}"#,
+        )
+        .expect("explicit wrapped DEK purpose");
+        assert_eq!(wrapped_dek.purpose, EncryptionPurpose::WrappedDek);
     }
 }

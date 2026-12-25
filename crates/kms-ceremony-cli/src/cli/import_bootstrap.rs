@@ -1,7 +1,7 @@
 use crate::cli::hmac::{build_signed_request_headers_with_body, resolve_cli_config};
 use anyhow::{Context, Result, bail};
 use dialoguer::Password;
-use kms_core::crypto::aes::decrypt_bytes_with_argon2_raw;
+use kms_core::crypto::aes::decrypt_bootstrap_envelope;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -81,8 +81,8 @@ pub async fn handle_import_bootstrap(file: PathBuf, service_url: Option<String>)
         .interact()
         .context("Failed to read passphrase")?;
 
-    // 2. Odszyfrowujemy surowe bajty wygenerowane przez Go (Argon2id + AES-GCM)
-    let plaintext = decrypt_bytes_with_argon2_raw(&pass, &content_bytes)
+    // 2. Decrypt only the canonical VKMS envelope expected for bootstrap imports.
+    let plaintext = decrypt_bootstrap_envelope(&pass, &content_bytes)
         .map_err(|e| anyhow::anyhow!("bootstrap file authentication failed: {e}"))?;
 
     // Zeroize passphrase

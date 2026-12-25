@@ -12,7 +12,7 @@ use crate::{
             repository::AuditRepository,
             service::AuditService,
         },
-        crypto::{EncryptedPrivateKey, GeneratedDataKey, KmsCryptoService, RawKeyPair},
+        crypto::{EncryptedEnvelope, GeneratedDataKey, KmsCryptoService, RawKeyPair},
         keys::models::{KeyAlgorithm, ServiceId},
     },
     errors::{AppError, AppResult},
@@ -20,6 +20,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use axum::extract::FromRequestParts;
+use kms_core::crypto::envelope::CiphertextContext;
 
 #[derive(Default)]
 struct RecordingAuditRepository {
@@ -54,19 +55,31 @@ impl KmsCryptoService for CountingCrypto {
         Err(AppError::Internal("unused test operation".into()))
     }
 
-    async fn generate_data_key(&self, _algorithm: KeyAlgorithm) -> AppResult<GeneratedDataKey> {
+    async fn generate_data_key(
+        &self,
+        _algorithm: KeyAlgorithm,
+        _context: CiphertextContext,
+    ) -> AppResult<GeneratedDataKey> {
         Err(AppError::Internal("unused test operation".into()))
     }
 
-    async fn encrypt_private_key(&self, plaintext: &[u8]) -> AppResult<EncryptedPrivateKey> {
+    async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        _context: CiphertextContext,
+    ) -> AppResult<EncryptedEnvelope> {
         self.encrypt_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(EncryptedPrivateKey {
+        Ok(EncryptedEnvelope {
             ciphertext: plaintext.to_vec(),
             master_key_version: 7,
         })
     }
 
-    async fn decrypt_private_key(&self, encrypted: &EncryptedPrivateKey) -> AppResult<Vec<u8>> {
+    async fn decrypt(
+        &self,
+        encrypted: &EncryptedEnvelope,
+        _context: CiphertextContext,
+    ) -> AppResult<Vec<u8>> {
         self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
         Ok(encrypted.ciphertext.clone())
     }
@@ -196,7 +209,8 @@ async fn decrypt_allowed_for_caller_and_target_runs_crypto_and_audits_actor() {
             DecryptDataInput {
                 caller_service: service("client-a"),
                 target_service: service("docs-driver-license"),
-                encrypted: EncryptedPrivateKey {
+                purpose: kms_core::crypto::envelope::EncryptionPurpose::ApplicationData,
+                encrypted: EncryptedEnvelope {
                     ciphertext: b"encrypted-test-data".to_vec(),
                     master_key_version: 7,
                 },
@@ -230,7 +244,8 @@ async fn decrypt_without_permission_is_denied_before_crypto() {
             DecryptDataInput {
                 caller_service: service("client-b"),
                 target_service: service("docs-driver-license"),
-                encrypted: EncryptedPrivateKey {
+                purpose: kms_core::crypto::envelope::EncryptionPurpose::ApplicationData,
+                encrypted: EncryptedEnvelope {
                     ciphertext: b"encrypted-test-data".to_vec(),
                     master_key_version: 7,
                 },

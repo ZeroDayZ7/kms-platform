@@ -11,7 +11,7 @@ use uuid::Uuid;
 use crate::infrastructure::redis::client::RedisManager;
 use crate::{
     domain::{
-        crypto::{EncryptedPrivateKey, KeyAlgorithm},
+        crypto::{EncryptedEnvelope, KeyAlgorithm},
         keys::{
             models::{KeyPairEntity, KeyPurpose, KeyStatus, ServiceId},
             repository::KeyRepository,
@@ -482,7 +482,7 @@ fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
         algorithm,
         purpose,
         public_key_pem: row.public_key_pem,
-        encrypted_private_key: EncryptedPrivateKey {
+        encrypted_private_key: EncryptedEnvelope {
             ciphertext: row.encrypted_key_data,
             master_key_version: row.master_key_version,
         },

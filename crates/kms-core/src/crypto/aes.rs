@@ -1,243 +1,354 @@
-use crate::crypto::keys::{KEY_SIZE, SecretKey};
+use crate::crypto::envelope::{
+    AES_256_GCM_KEY_SIZE, AES_GCM_NONCE_SIZE, CiphertextContext, EncryptionPurpose,
+    EnvelopeMetadata, KeyDerivation, ParsedEnvelope, encode_header, inspect_envelope,
+    parse_envelope,
+};
 use aes_gcm::{
     Aes256Gcm, Nonce,
-    aead::{Aead, KeyInit},
+    aead::{Aead, KeyInit, Payload},
 };
 use anyhow::{Result, anyhow};
-use argon2::{Algorithm, Argon2, Params, Version, password_hash::SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
 use getrandom::getrandom;
 use serde::{Deserialize, Serialize};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct EncryptedContainer {
-    pub salt: String,       // Sól dla Argon2
-    pub nonce: String,      // IV dla AES-GCM
-    pub ciphertext: String, // Zaszyfrowane dane
+    pub envelope: Vec<u8>,
 }
 
-// Parametry derywacji klucza Argon2id zgodne z zaleceniami OWASP / RFC 9106 dla środowisk o wysokim rygorze bezpieczeństwa:
-// - m_cost (Memory cost): Zużycie pamięci RAM w KiB. Utrudnia masowe ataki kryptoanalityczne przy użyciu dedykowanych układów GPU/ASIC/FPGA. Dobre wartości: 19456 KiB (19 MiB) do 65536 KiB (64 MiB).
-pub const ARGON2_M_COST: u32 = 65536;
+const ARGON2_M_COST: u32 = 65536;
+const ARGON2_T_COST: u32 = 3;
+const ARGON2_P_COST: u32 = 4;
+const ARGON2_SALT_SIZE: usize = 16;
 
-// - t_cost (Time cost): Liczba iteracji określająca czas wykonywania algorytmu. Dobre wartości: 1 do 3 iteracji (wyższy rygor w systemach KMS).
-pub const ARGON2_T_COST: u32 = 3;
-
-// - p_cost (Parallelism cost): Liczba wątków przetwarzających dane równolegle. Dobre wartości: 1 do 4 wątków (w zależności od architektury CPU).
-pub const ARGON2_P_COST: u32 = 4;
-
-fn get_argon2_instance() -> Result<Argon2<'static>> {
-    let params = Params::new(ARGON2_M_COST, ARGON2_T_COST, ARGON2_P_COST, Some(KEY_SIZE))
-        .map_err(|e| anyhow!("Błąd konfiguracji parametrów Argon2id: {e}"))?;
-    Ok(Argon2::new(Algorithm::Argon2id, Version::V0x13, params))
+fn derive_password_key(
+    password: &str,
+    salt: &[u8],
+) -> Result<Zeroizing<[u8; AES_256_GCM_KEY_SIZE]>> {
+    if salt.len() != ARGON2_SALT_SIZE {
+        return Err(anyhow!("Invalid Argon2id salt length"));
+    }
+    let params = Params::new(
+        ARGON2_M_COST,
+        ARGON2_T_COST,
+        ARGON2_P_COST,
+        Some(AES_256_GCM_KEY_SIZE),
+    )
+    .map_err(|error| anyhow!("Invalid Argon2id parameters: {error}"))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; AES_256_GCM_KEY_SIZE]);
+    argon2
+        .hash_password_into(password.as_bytes(), salt, key.as_mut())
+        .map_err(|error| anyhow!("Argon2id key derivation failed: {error}"))?;
+    Ok(key)
 }
 
-/// Generuje losową sól i derywuje klucz symetryczny AES-256 z podanego hasła (Argon2id)
-//#region derive_key_from_password
-pub fn derive_key_from_password(password: &str) -> Result<(SecretKey, String)> {
-    let mut rng_bytes = [0u8; 16];
-    getrandom(&mut rng_bytes).map_err(|e| anyhow!("Nie udało się wygenerować soli: {e}"))?;
-
-    let salt =
-        SaltString::encode_b64(&rng_bytes).map_err(|e| anyhow!("Błąd kodowania soli B64: {e}"))?;
-
-    let mut key_bytes = [0u8; KEY_SIZE];
-    get_argon2_instance()?
-        .hash_password_into(
-            password.as_bytes(),
-            salt.as_str().as_bytes(),
-            &mut key_bytes,
+fn encrypt_aes_gcm(
+    key: &[u8],
+    nonce_bytes: &[u8; AES_GCM_NONCE_SIZE],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|error| anyhow!("Invalid AES-256-GCM key: {error}"))?;
+    let nonce = Nonce::from_slice(nonce_bytes);
+    cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext,
+                aad,
+            },
         )
-        .map_err(|e| anyhow!("Błąd derywacji klucza Argon2id: {e}"))?;
-
-    Ok((SecretKey::from_bytes(key_bytes), salt.to_string()))
+        .map_err(|_| anyhow!("AES-256-GCM encryption failed"))
 }
 
-/// Odtwarza klucz symetryczny z hasła na podstawie istniejącej soli z kontenera
-//#region derive_key_with_salt
-pub fn derive_key_with_salt(password: &str, salt_str: &str) -> Result<SecretKey> {
-    let mut key_bytes = [0u8; KEY_SIZE];
-    get_argon2_instance()?
-        .hash_password_into(password.as_bytes(), salt_str.as_bytes(), &mut key_bytes)
-        .map_err(|e| anyhow!("Błąd derywacji klucza z solą: {e}"))?;
-
-    Ok(SecretKey::from_bytes(key_bytes))
+fn decrypt_aes_gcm(key: &[u8], parsed: &ParsedEnvelope<'_>) -> Result<Zeroizing<Vec<u8>>> {
+    let cipher = Aes256Gcm::new_from_slice(key)
+        .map_err(|error| anyhow!("Invalid AES-256-GCM key: {error}"))?;
+    let nonce = Nonce::from_slice(parsed.nonce);
+    let plaintext = cipher
+        .decrypt(
+            nonce,
+            Payload {
+                msg: parsed.ciphertext_and_tag,
+                aad: parsed.header,
+            },
+        )
+        .map_err(|_| anyhow!("Ciphertext authentication failed"))?;
+    Ok(Zeroizing::new(plaintext))
 }
 
-/// Szyfruje dowolne bajty za pomocą klucza derywowanego z hasła (Argon2id -> AES-GCM)
-//#region encrypt_bytes_with_password
-pub fn encrypt_bytes_with_password(password: &str, data: &[u8]) -> Result<EncryptedContainer> {
-    let (key, salt) = derive_key_from_password(password)?;
-    let cipher = Aes256Gcm::new_from_slice(key.as_bytes())?;
+fn seal_with_derivation(
+    key: &[u8],
+    metadata: &EnvelopeMetadata,
+    derivation: KeyDerivation,
+    salt: &[u8],
+    plaintext: &[u8],
+) -> Result<Vec<u8>> {
+    let header = encode_header(metadata, derivation, salt)?;
+    let mut nonce = Zeroizing::new([0u8; AES_GCM_NONCE_SIZE]);
+    getrandom(nonce.as_mut()).map_err(|error| anyhow!("Nonce generation failed: {error}"))?;
+    let ciphertext = encrypt_aes_gcm(key, &nonce, &header, plaintext)?;
 
-    let mut nonce_bytes = [0u8; 12];
-    getrandom(&mut nonce_bytes).map_err(|e| anyhow!(e.to_string()))?;
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let ciphertext = cipher
-        .encrypt(nonce, data)
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    // Wrap ciphertext in Zeroizing so its contents are zeroed when dropped
-    let ciphertext_z = Zeroizing::new(ciphertext);
-    let ciphertext_hex = hex::encode(&*ciphertext_z);
-
-    // Nonce is not secret but zeroize the stack buffer anyway
-    let nonce_hex = hex::encode(nonce_bytes);
-    nonce_bytes.zeroize();
-
-    Ok(EncryptedContainer {
-        salt,
-        nonce: nonce_hex,
-        ciphertext: ciphertext_hex,
-    })
+    let mut envelope = Vec::with_capacity(header.len() + nonce.len() + ciphertext.len());
+    envelope.extend_from_slice(&header);
+    envelope.extend_from_slice(nonce.as_ref());
+    envelope.extend_from_slice(&ciphertext);
+    Ok(envelope)
 }
 
-/// Odszyfrowuje dowolne bajty za pomocą klucza derywowanego z hasła i soli z kontenera
-//#region decrypt_bytes_with_password
+/// Encrypt with an already-derived 256-bit key. The complete serialized envelope header is AAD.
+pub fn seal(key: &[u8], metadata: &EnvelopeMetadata, plaintext: &[u8]) -> Result<Vec<u8>> {
+    if key.len() != AES_256_GCM_KEY_SIZE {
+        return Err(anyhow!("AES-256-GCM requires a 32-byte key"));
+    }
+    seal_with_derivation(key, metadata, KeyDerivation::RawKey, &[], plaintext)
+}
+
+/// Decrypt only an envelope whose complete metadata matches the expected values.
+pub fn open(
+    key: &[u8],
+    expected: &EnvelopeMetadata,
+    envelope: &[u8],
+) -> Result<Zeroizing<Vec<u8>>> {
+    if key.len() != AES_256_GCM_KEY_SIZE {
+        return Err(anyhow!("AES-256-GCM requires a 32-byte key"));
+    }
+    let parsed = parse_envelope(envelope)?;
+    if parsed.derivation != KeyDerivation::RawKey {
+        return Err(anyhow!(
+            "Ciphertext envelope uses an unexpected key derivation"
+        ));
+    }
+    if &parsed.metadata != expected {
+        return Err(anyhow!(
+            "Ciphertext envelope metadata does not match the expected context"
+        ));
+    }
+    decrypt_aes_gcm(key, &parsed)
+}
+
+/// Encrypt a ceremony/bootstrap secret using Argon2id and the canonical AES-GCM envelope.
+pub fn encrypt_bytes_with_password(
+    password: &str,
+    data: &[u8],
+    metadata: &EnvelopeMetadata,
+) -> Result<EncryptedContainer> {
+    let mut salt = Zeroizing::new([0u8; ARGON2_SALT_SIZE]);
+    getrandom(salt.as_mut()).map_err(|error| anyhow!("Salt generation failed: {error}"))?;
+    let key = derive_password_key(password, salt.as_ref())?;
+    let envelope = seal_with_derivation(
+        key.as_ref(),
+        metadata,
+        KeyDerivation::Argon2id,
+        salt.as_ref(),
+        data,
+    )?;
+    Ok(EncryptedContainer { envelope })
+}
+
+/// Decrypt only a password-protected envelope with the expected typed purpose and binding.
 pub fn decrypt_bytes_with_password(
     password: &str,
     container: &EncryptedContainer,
-) -> Result<Vec<u8>> {
-    let key = derive_key_with_salt(password, &container.salt)?;
-    let cipher = Aes256Gcm::new_from_slice(key.as_bytes()).map_err(|e| anyhow!(e.to_string()))?;
-
-    let nonce_bytes = hex::decode(&container.nonce).map_err(|e| anyhow!(e.to_string()))?;
-    let ciphertext_bytes =
-        hex::decode(&container.ciphertext).map_err(|e| anyhow!(e.to_string()))?;
-    if nonce_bytes.len() != 12 {
-        return Err(anyhow!("Invalid nonce length: expected 12 bytes"));
+    expected: &EnvelopeMetadata,
+) -> Result<Zeroizing<Vec<u8>>> {
+    let parsed = parse_envelope(&container.envelope)?;
+    if parsed.derivation != KeyDerivation::Argon2id {
+        return Err(anyhow!("Ciphertext envelope is not password-derived"));
     }
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    // Wrap ciphertext_bytes in Zeroizing so it is zeroed after decrypt
-    let ciphertext_z = Zeroizing::new(ciphertext_bytes);
-    let decrypted_bytes = cipher
-        .decrypt(nonce, &ciphertext_z[..])
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    // zeroize nonce buffer
-    // nonce_bytes is owned Vec<u8>
-    let mut nb = nonce_bytes;
-    nb.zeroize();
-
-    Ok(decrypted_bytes)
+    if &parsed.metadata != expected {
+        return Err(anyhow!(
+            "Ciphertext envelope metadata does not match the expected context"
+        ));
+    }
+    let key = derive_password_key(password, parsed.salt)?;
+    decrypt_aes_gcm(key.as_ref(), &parsed)
 }
 
-//#region encrypt_storage_key
-pub fn encrypt_storage_key(
-    master_key: &SecretKey,
-    storage_key: &SecretKey,
-) -> Result<EncryptedContainer> {
-    let salt = SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
-    let salt_str = salt.to_string();
-
-    let cipher = Aes256Gcm::new_from_slice(master_key.as_bytes())?;
-
-    let mut nonce_bytes = [0u8; 12];
-    getrandom(&mut nonce_bytes).map_err(|e| anyhow!(e.to_string()))?;
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(nonce, storage_key.as_bytes().as_slice())
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    Ok(EncryptedContainer {
-        salt: salt_str,
-        nonce: hex::encode(nonce_bytes),
-        ciphertext: hex::encode(ciphertext),
-    })
-}
-
-//#region decrypt_storage_key
-pub fn decrypt_storage_key(
-    master_key: &SecretKey,
-    container: &EncryptedContainer,
-) -> Result<SecretKey> {
-    let cipher =
-        Aes256Gcm::new_from_slice(master_key.as_bytes()).map_err(|e| anyhow!(e.to_string()))?;
-
-    let nonce_bytes = hex::decode(&container.nonce).map_err(|e| anyhow!(e.to_string()))?;
-    let ciphertext_bytes =
-        hex::decode(&container.ciphertext).map_err(|e| anyhow!(e.to_string()))?;
-    if nonce_bytes.len() != 12 {
-        return Err(anyhow!("Invalid nonce length: expected 12 bytes"));
+/// Decrypt a password-protected canonical envelope from an external bootstrap producer.
+pub fn decrypt_bootstrap_envelope(password: &str, envelope: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
+    let metadata = inspect_envelope(envelope)?;
+    if metadata.key_version != 1 {
+        return Err(anyhow!("Unsupported bootstrap envelope key version"));
     }
-    let nonce = Nonce::from_slice(&nonce_bytes);
-
-    let mut decrypted_bytes = cipher
-        .decrypt(nonce, ciphertext_bytes.as_slice())
-        .map_err(|e| anyhow!(e.to_string()))?;
-
-    if decrypted_bytes.len() != KEY_SIZE {
-        decrypted_bytes.zeroize();
-        return Err(anyhow!("Invalid key length recovered"));
-    }
-
-    let mut out = [0u8; KEY_SIZE];
-    out.copy_from_slice(&decrypted_bytes);
-    decrypted_bytes.zeroize();
-
-    Ok(SecretKey::from_bytes(out))
-}
-
-/// Odszyfrowuje surowy bufor pliku zaszyfrowany przez Go (`EncryptFileArgon2`)
-/// Format układu bajtów w pliku: [16 B salt][12 B nonce][ciphertext + tag]
-pub fn decrypt_bytes_with_argon2_raw(password: &str, data: &[u8]) -> Result<Vec<u8>> {
-    const SALT_LEN: usize = 16;
-    const NONCE_LEN: usize = 12;
-
-    if data.len() < SALT_LEN + NONCE_LEN {
-        return Err(anyhow!("Invalid encrypted file format: file too short"));
-    }
-
-    let salt = &data[..SALT_LEN];
-    let encrypted_data = &data[SALT_LEN..];
-
-    let nonce_bytes = &encrypted_data[..NONCE_LEN];
-    let ciphertext = &encrypted_data[NONCE_LEN..];
-
-    // DOPASOWANE PARAMETRY z Go DefaultArgon2Params():
-    // Memory: 65536 (64 MB), Time: 3, Threads: 4, KeyLen: 32
-    let params = Params::new(65536, 3, 4, Some(KEY_SIZE))
-        .map_err(|e| anyhow!("Błąd parametrów Argon2id dla binarnego formatu Go: {e}"))?;
-
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
-    let mut key_bytes = [0u8; KEY_SIZE];
-    argon2
-        .hash_password_into(password.as_bytes(), salt, &mut key_bytes)
-        .map_err(|e| anyhow!("Błąd derywacji klucza Argon2id: {e}"))?;
-
-    let cipher = Aes256Gcm::new_from_slice(&key_bytes)
-        .map_err(|e| anyhow!("Błąd inicjalizacji AES-256-GCM: {e}"))?;
-
-    // Czyszczenie klucza w pamięci
-    key_bytes.zeroize();
-
-    let nonce = Nonce::from_slice(nonce_bytes);
-    let decrypted_bytes = cipher.decrypt(nonce, ciphertext).map_err(|e| {
-        anyhow!("Błąd deszyfrowania (nieprawidłowe hasło lub uszkodzony plik): {e}")
-    })?;
-
-    Ok(decrypted_bytes)
+    let expected = EnvelopeMetadata::new(
+        "bootstrap-passphrase",
+        1,
+        CiphertextContext::new(EncryptionPurpose::BootstrapImport, "bootstrap-import-v1"),
+    );
+    let container = EncryptedContainer {
+        envelope: envelope.to_vec(),
+    };
+    decrypt_bytes_with_password(password, &container, &expected)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crypto::envelope::{AES_GCM_NONCE_SIZE, ENVELOPE_FORMAT_VERSION, inspect_envelope};
+
+    fn test_metadata() -> EnvelopeMetadata {
+        EnvelopeMetadata::new(
+            "master_key",
+            7,
+            CiphertextContext::new(
+                EncryptionPurpose::ApplicationData,
+                "service:alpha:target:beta",
+            ),
+        )
+    }
+
+    fn encrypted_test_payload() -> (Vec<u8>, EnvelopeMetadata) {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let metadata = test_metadata();
+        let envelope = seal(&key, &metadata, b"authenticated secret").expect("seal");
+        (envelope, metadata)
+    }
 
     #[test]
-    fn decrypt_invalid_nonce_len_returns_err() {
-        let (_k, salt) = derive_key_from_password("test-password").expect("derive failed");
+    fn raw_key_envelope_round_trips_and_reports_authenticated_key_version() {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let (envelope, metadata) = encrypted_test_payload();
+        let plaintext = open(&key, &metadata, &envelope).expect("open");
+        assert_eq!(plaintext.as_slice(), b"authenticated secret");
+        assert_eq!(inspect_envelope(&envelope).expect("inspect"), metadata);
+    }
 
-        let container = EncryptedContainer {
-            salt,
-            // intentionally wrong nonce length (8 bytes instead of 12)
-            nonce: hex::encode(vec![0u8; 8]),
-            ciphertext: hex::encode(vec![]),
-        };
+    #[test]
+    fn ciphertext_tag_and_nonce_tampering_are_rejected() {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let (envelope, metadata) = encrypted_test_payload();
+        let header_len = 17 + metadata.key_id.len() + metadata.context.binding.len();
 
-        let res = decrypt_bytes_with_password("test-password", &container);
-        assert!(res.is_err(), "Expected error for invalid nonce length");
+        let mut changed_ciphertext = envelope.clone();
+        changed_ciphertext[header_len + AES_GCM_NONCE_SIZE] ^= 1;
+        assert!(open(&key, &metadata, &changed_ciphertext).is_err());
+
+        let mut changed_tag = envelope.clone();
+        *changed_tag.last_mut().expect("tag byte") ^= 1;
+        assert!(open(&key, &metadata, &changed_tag).is_err());
+
+        let mut changed_nonce = envelope;
+        changed_nonce[header_len] ^= 1;
+        assert!(open(&key, &metadata, &changed_nonce).is_err());
+    }
+
+    #[test]
+    fn authenticated_header_context_and_purpose_cannot_be_changed_or_reused() {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let (envelope, metadata) = encrypted_test_payload();
+
+        let mut changed_header = envelope.clone();
+        changed_header[10] ^= 1;
+        let mut changed_version = metadata.clone();
+        changed_version.key_version ^= 1;
+        assert!(open(&key, &changed_version, &changed_header).is_err());
+
+        let mut changed_context_header = envelope.clone();
+        let context_start = 17 + metadata.key_id.len();
+        changed_context_header[context_start] ^= 1;
+        let mut changed_context = metadata.clone();
+        let mut binding = changed_context.context.binding.into_bytes();
+        binding[0] ^= 1;
+        changed_context.context.binding = String::from_utf8(binding).expect("ASCII binding");
+        assert!(open(&key, &changed_context, &changed_context_header).is_err());
+
+        let mut changed_purpose_header = envelope.clone();
+        changed_purpose_header[11] = EncryptionPurpose::WrappedDek as u8;
+        let changed_purpose = EnvelopeMetadata::new(
+            "master_key",
+            7,
+            CiphertextContext::new(
+                EncryptionPurpose::WrappedDek,
+                metadata.context.binding.clone(),
+            ),
+        );
+        assert!(open(&key, &changed_purpose, &changed_purpose_header).is_err());
+
+        let wrong_binding = EnvelopeMetadata::new(
+            "master_key",
+            7,
+            CiphertextContext::new(
+                EncryptionPurpose::ApplicationData,
+                "service:other:target:beta",
+            ),
+        );
+        assert!(open(&key, &wrong_binding, &envelope).is_err());
+
+        let wrong_purpose = EnvelopeMetadata::new(
+            "master_key",
+            7,
+            CiphertextContext::new(EncryptionPurpose::WrappedDek, "service:alpha:target:beta"),
+        );
+        assert!(open(&key, &wrong_purpose, &envelope).is_err());
+    }
+
+    #[test]
+    fn unsupported_format_algorithm_and_truncated_envelopes_fail_closed() {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let (envelope, metadata) = encrypted_test_payload();
+
+        let mut unsupported_format = envelope.clone();
+        unsupported_format[4] = ENVELOPE_FORMAT_VERSION + 1;
+        assert!(open(&key, &metadata, &unsupported_format).is_err());
+
+        let mut unknown_algorithm = envelope.clone();
+        unknown_algorithm[5] = 0xff;
+        assert!(open(&key, &metadata, &unknown_algorithm).is_err());
+
+        let mut unknown_purpose = envelope.clone();
+        unknown_purpose[11] = 0xff;
+        assert!(open(&key, &metadata, &unknown_purpose).is_err());
+
+        assert!(open(&key, &metadata, &envelope[..16]).is_err());
+        let truncated_tag = &envelope[..envelope.len() - 1];
+        assert!(open(&key, &metadata, truncated_tag).is_err());
+    }
+
+    #[test]
+    fn wrong_key_version_and_key_identifier_are_rejected() {
+        let key = [0x5a; AES_256_GCM_KEY_SIZE];
+        let (envelope, metadata) = encrypted_test_payload();
+        let wrong_version = EnvelopeMetadata::new("master_key", 8, metadata.context.clone());
+        assert!(open(&key, &wrong_version, &envelope).is_err());
+        let wrong_key = EnvelopeMetadata::new("other_key", 7, metadata.context);
+        assert!(open(&key, &wrong_key, &envelope).is_err());
+    }
+
+    #[test]
+    fn password_encryption_uses_the_canonical_authenticated_envelope() {
+        let context =
+            CiphertextContext::new(EncryptionPurpose::CeremonyShare, "ceremony:7:share:2");
+        let metadata = EnvelopeMetadata::new("ceremony-share-password", 7, context);
+        let encrypted =
+            encrypt_bytes_with_password("passphrase", b"secret share", &metadata).expect("encrypt");
+        let plaintext =
+            decrypt_bytes_with_password("passphrase", &encrypted, &metadata).expect("decrypt");
+        assert_eq!(plaintext.as_slice(), b"secret share");
+        assert_eq!(
+            inspect_envelope(&encrypted.envelope).expect("metadata"),
+            metadata
+        );
+    }
+
+    #[test]
+    fn password_encryption_rejects_wrong_context() {
+        let metadata = EnvelopeMetadata::new(
+            "ceremony-share-password",
+            7,
+            CiphertextContext::new(EncryptionPurpose::CeremonyShare, "ceremony:7:share:2"),
+        );
+        let encrypted =
+            encrypt_bytes_with_password("passphrase", b"secret share", &metadata).expect("encrypt");
+        let wrong = EnvelopeMetadata::new(
+            "ceremony-share-password",
+            7,
+            CiphertextContext::new(EncryptionPurpose::CeremonyShare, "ceremony:7:share:3"),
+        );
+        assert!(decrypt_bytes_with_password("passphrase", &encrypted, &wrong).is_err());
     }
 }

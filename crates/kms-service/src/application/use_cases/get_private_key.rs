@@ -10,7 +10,7 @@ use crate::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, ServiceId},
             repository::KeyRepository,
@@ -149,7 +149,14 @@ where
         // 3. Odszyfrowanie klucza prywatnego Master Keyem
         let decrypted_private_key = self
             .crypto_service
-            .decrypt_private_key(&active_key.encrypted_private_key)
+            .decrypt(
+                &active_key.encrypted_private_key,
+                key_material_context(
+                    &active_key.service_id.0,
+                    active_key.algorithm,
+                    active_key.version,
+                ),
+            )
             .await?;
 
         let preload_enabled = self

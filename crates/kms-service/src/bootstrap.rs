@@ -3,6 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use kms_core::hsm::client::send_hsm_request;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
 
@@ -10,7 +11,7 @@ use crate::{
     config::acl::AclSettings,
     domain::{
         audit::models::{AuditAction, AuditLog, AuditStatus},
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, KeyPairEntity, KeyPurpose, KeyStatus},
             repository::KeyRepository,
@@ -44,6 +45,10 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
                     let test_req = HsmRequest::Encrypt {
                         key_id: "master_key".to_string(),
                         key_version: None,
+                        context: CiphertextContext::new(
+                            EncryptionPurpose::ApplicationData,
+                            "startup-healthcheck",
+                        ),
                         plaintext: b"healthcheck".to_vec(),
                     };
                     match send_hsm_request(socket_path, &test_req, None).await {
@@ -152,7 +157,10 @@ where
             if rule.preload && key.encrypted_private_key.master_key_version == active_master_version
             {
                 let plaintext = crypto_service
-                    .decrypt_private_key(&key.encrypted_private_key)
+                    .decrypt(
+                        &key.encrypted_private_key,
+                        key_material_context(&key.service_id.0, key.algorithm, key.version),
+                    )
                     .await?;
                 key_cache.insert(
                     &key.service_id,
@@ -232,7 +240,10 @@ where
                     };
 
                     let encrypted_private_key = crypto_service
-                        .encrypt_private_key(generated_key.private_key_bytes.as_bytes())
+                        .encrypt(
+                            generated_key.private_key_bytes.as_bytes(),
+                            key_material_context(&target_service.0, algorithm, 1),
+                        )
                         .await?;
 
                     let new_key = KeyPairEntity {
@@ -287,7 +298,14 @@ where
             // 2. Ładuj do RAM tylko wtedy, gdy preload == true
             if rule.preload {
                 let private_key = crypto_service
-                    .decrypt_private_key(&active_key.encrypted_private_key)
+                    .decrypt(
+                        &active_key.encrypted_private_key,
+                        key_material_context(
+                            &active_key.service_id.0,
+                            active_key.algorithm,
+                            active_key.version,
+                        ),
+                    )
                     .await?;
 
                 key_cache.insert(

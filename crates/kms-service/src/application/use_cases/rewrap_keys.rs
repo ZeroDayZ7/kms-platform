@@ -2,7 +2,7 @@ use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
 use crate::domain::audit::models::{AuditAction, AuditLog, AuditStatus, RequestContext};
 use crate::domain::audit::repository::AuditRepository;
 use crate::domain::audit::service::AuditService;
-use crate::domain::crypto::KmsCryptoService;
+use crate::domain::crypto::{KmsCryptoService, key_material_context};
 use crate::domain::keys::models::ServiceId;
 use crate::domain::keys::repository::{RewrapJobClaim, RewrapKeyUpdate, RewrapRepository};
 use crate::errors::{AppError, AppResult};
@@ -266,14 +266,13 @@ where
                     ));
                 }
 
+                let context = key_material_context(&key.service_id.0, key.algorithm, key.version);
                 let decrypted = Zeroizing::new(
                     crypto_service
-                        .decrypt_private_key(&key.encrypted_private_key)
+                        .decrypt(&key.encrypted_private_key, context.clone())
                         .await?,
                 );
-                let encrypted = crypto_service
-                    .encrypt_private_key(decrypted.as_ref())
-                    .await?;
+                let encrypted = crypto_service.encrypt(decrypted.as_ref(), context).await?;
                 if encrypted.master_key_version != input.target_master_version {
                     return Err(AppError::Conflict(format!(
                         "vHSM active key changed during rewrap (expected {}, got {})",
@@ -415,7 +414,7 @@ mod tests {
         commits: usize,
         fail_read_after_commit: bool,
         fail_commit: bool,
-        mutation_before_commit: Option<(Uuid, crate::domain::crypto::EncryptedPrivateKey)>,
+        mutation_before_commit: Option<(Uuid, crate::domain::crypto::EncryptedEnvelope)>,
         audit_events: Vec<AuditLog>,
     }
 
@@ -608,11 +607,11 @@ mod tests {
             }
         }
 
-        fn wrap(version: i32, plaintext: &[u8]) -> crate::domain::crypto::EncryptedPrivateKey {
+        fn wrap(version: i32, plaintext: &[u8]) -> crate::domain::crypto::EncryptedEnvelope {
             let mask = version as u8;
             let mut ciphertext = vec![mask];
             ciphertext.extend(plaintext.iter().map(|byte| byte ^ mask));
-            crate::domain::crypto::EncryptedPrivateKey {
+            crate::domain::crypto::EncryptedEnvelope {
                 ciphertext,
                 master_key_version: version,
             }
@@ -628,9 +627,10 @@ mod tests {
             Ok(self.active_version)
         }
 
-        async fn decrypt_private_key(
+        async fn decrypt(
             &self,
-            encrypted: &crate::domain::crypto::EncryptedPrivateKey,
+            encrypted: &crate::domain::crypto::EncryptedEnvelope,
+            _context: kms_core::crypto::envelope::CiphertextContext,
         ) -> AppResult<Vec<u8>> {
             if self.unavailable {
                 return Err(AppError::crypto_error("simulated VHSM outage"));
@@ -648,10 +648,11 @@ mod tests {
                 .collect())
         }
 
-        async fn encrypt_private_key(
+        async fn encrypt(
             &self,
             plaintext: &[u8],
-        ) -> AppResult<crate::domain::crypto::EncryptedPrivateKey> {
+            _context: kms_core::crypto::envelope::CiphertextContext,
+        ) -> AppResult<crate::domain::crypto::EncryptedEnvelope> {
             if self.unavailable {
                 return Err(AppError::crypto_error("simulated VHSM outage"));
             }
@@ -670,7 +671,11 @@ mod tests {
         fn generate_symmetric_key(&self) -> AppResult<RawKeyPair> {
             Err(AppError::Internal("unused test method".into()))
         }
-        async fn generate_data_key(&self, _algorithm: KeyAlgorithm) -> AppResult<GeneratedDataKey> {
+        async fn generate_data_key(
+            &self,
+            _algorithm: KeyAlgorithm,
+            _context: kms_core::crypto::envelope::CiphertextContext,
+        ) -> AppResult<GeneratedDataKey> {
             Err(AppError::Internal("unused test method".into()))
         }
     }
@@ -694,7 +699,10 @@ mod tests {
             assert_eq!(key.encrypted_private_key.master_key_version, 3);
             assert!(
                 crypto
-                    .decrypt_private_key(&key.encrypted_private_key)
+                    .decrypt(
+                        &key.encrypted_private_key,
+                        key_material_context(&key.service_id.0, key.algorithm, key.version),
+                    )
                     .await
                     .is_ok()
             );
@@ -903,12 +911,25 @@ mod tests {
 
         let result = rewrap_keys(repo.clone(), crypto.clone(), input(2, 5)).await?;
         assert!(result.completed);
-        let stored = repo.key(1).await.encrypted_private_key;
+        let stored_key = repo.key(1).await;
+        let stored = stored_key.encrypted_private_key;
         assert_eq!(
             stored.ciphertext,
             FakeCrypto::wrap(2, b"newer-writer").ciphertext
         );
-        assert_eq!(crypto.decrypt_private_key(&stored).await?, b"newer-writer");
+        assert_eq!(
+            crypto
+                .decrypt(
+                    &stored,
+                    key_material_context(
+                        &stored_key.service_id.0,
+                        stored_key.algorithm,
+                        stored_key.version,
+                    ),
+                )
+                .await?,
+            b"newer-writer"
+        );
         Ok(())
     }
 

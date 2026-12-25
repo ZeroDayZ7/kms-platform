@@ -14,6 +14,7 @@ use crate::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 
 pub const DEFAULT_PASSWORD_LEN: usize = 32;
 
@@ -21,8 +22,6 @@ pub struct GeneratedCredentialBlob {
     pub credential_id: uuid::Uuid,
     pub username: String,
     pub plaintext_password: zeroize::Zeroizing<String>,
-    pub encrypted_password: Vec<u8>,
-    pub nonce: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -193,7 +192,17 @@ impl IssueAgentCredentialUseCase {
             "Fetched target resource metadata for credential provisioning"
         );
 
-        let admin_conn_bytes = match state.crypto_service.decrypt_bytes(&conn_encrypted).await {
+        let admin_conn_bytes = match state
+            .crypto_service
+            .decrypt_bytes(
+                &conn_encrypted,
+                CiphertextContext::new(
+                    EncryptionPurpose::ConnectionString,
+                    format!("target-resource:{target_id}"),
+                ),
+            )
+            .await
+        {
             Ok(b) => b,
             Err(e) => {
                 // try to fetch vHSM master key version for extra context
@@ -264,7 +273,16 @@ impl IssueAgentCredentialUseCase {
 
             let plaintext_bytes = match state
                 .crypto_service
-                .decrypt_bytes(&active_encrypted_blob)
+                .decrypt_bytes(
+                    &active_encrypted_blob,
+                    CiphertextContext::new(
+                        EncryptionPurpose::ProvisionedCredential,
+                        format!(
+                            "credential:{active_id}:service:{}:target:{target_id}",
+                            input.caller_service
+                        ),
+                    ),
+                )
                 .await
             {
                 Ok(b) => b,
@@ -377,7 +395,16 @@ impl IssueAgentCredentialUseCase {
 
         let encrypted_blob = state
             .crypto_service
-            .encrypt_private_key(payload_zero.as_ref())
+            .encrypt(
+                payload_zero.as_ref(),
+                CiphertextContext::new(
+                    EncryptionPurpose::ProvisionedCredential,
+                    format!(
+                        "credential:{}:service:{}:target:{target_id}",
+                        generated.credential_id, input.caller_service
+                    ),
+                ),
+            )
             .await
             .map_err(|e| {
                 AppError::crypto_error_with_source(
@@ -588,7 +615,7 @@ pub async fn generate_secure_credential(
     let _key_id =
         kek_id.ok_or_else(|| AppError::Internal("No active KEK found for encryption".into()))?;
 
-    let (credential_id, password_b64, wrapped_password, _key_version) = crypto_service
+    let (credential_id, password_b64, _wrapped_password, _key_version) = crypto_service
         .generate_credential(length)
         .await
         .map_err(|e| {
@@ -597,13 +624,6 @@ pub async fn generate_secure_credential(
                 e,
             )
         })?;
-
-    if wrapped_password.len() < 12 {
-        return Err(AppError::crypto_error(
-            "Wrapped password payload too short (missing nonce)",
-        ));
-    }
-    let nonce = wrapped_password[..12].to_vec();
 
     let id_bytes = hex::decode(&credential_id)
         .map_err(|_| AppError::crypto_error("Invalid credential id format from vHSM"))?;
@@ -619,8 +639,6 @@ pub async fn generate_secure_credential(
         credential_id: uuid,
         username: username.to_string(),
         plaintext_password: zeroize::Zeroizing::new(password_b64),
-        encrypted_password: wrapped_password,
-        nonce,
     })
 }
 

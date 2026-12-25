@@ -4,6 +4,7 @@ use crate::domain::keys::models::{CredentialId, ServiceId, TargetId};
 use crate::errors::{AppError, AppResult};
 use crate::server::state::AppState;
 use chrono::Utc;
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use kms_db::repositories::{AuditQueries, BootstrapQueries};
 use kms_db::{Postgres, Transaction};
 use serde::{Deserialize, Serialize};
@@ -152,7 +153,13 @@ pub async fn import_bootstrap(
         let url_zero = Zeroizing::new(url_bytes);
         let encrypted = state
             .crypto_service
-            .encrypt_private_key(url_zero.as_ref())
+            .encrypt(
+                url_zero.as_ref(),
+                CiphertextContext::new(
+                    EncryptionPurpose::ConnectionString,
+                    format!("target-resource:{record_id}"),
+                ),
+            )
             .await
             .map_err(|e| {
                 error!(error = %e, record_id = %record_id, "Błąd crypto podczas szyfrowania connection_url");
@@ -268,7 +275,16 @@ pub async fn import_bootstrap(
         debug!(record_id = %record_id, payload_bytes_len = payload_zero.len(), "Szyfrowanie payloadu poświadczeń");
         let encrypted = state
             .crypto_service
-            .encrypt_private_key(payload_zero.as_ref())
+            .encrypt(
+                payload_zero.as_ref(),
+                CiphertextContext::new(
+                    EncryptionPurpose::DatabaseCredential,
+                    format!(
+                        "credential:{record_id}:service:{}:target:{}",
+                        rec.service_id.0, rec.target_db
+                    ),
+                ),
+            )
             .await
             .map_err(|e| {
                 error!(error = %e, service_id = %rec.service_id, "Błąd podczas szyfrowania poświadczeń");
@@ -277,15 +293,6 @@ pub async fn import_bootstrap(
                     e,
                 )
             })?;
-
-        if encrypted.ciphertext.len() < 12 {
-            error!(
-                len = encrypted.ciphertext.len(),
-                "Zaszyfrowany payload jest za krótki (wymagane min. 12 bajtów)"
-            );
-            let _ = tx.rollback().await;
-            return Err(AppError::crypto_error("Encrypted payload too short"));
-        }
 
         debug!(record_id = %record_id, ciphertext_len = encrypted.ciphertext.len(), "Zapisywanie credential do DB");
         let inserted = BootstrapQueries::insert_db_credential(

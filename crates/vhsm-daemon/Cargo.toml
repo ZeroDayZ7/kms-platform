@@ -5,7 +5,6 @@ edition = "2024"
 default-run = "vhsm-daemon"
 
 [dependencies]
-aes-gcm = { workspace = true }
 base64 = { workspace = true }
 hex = { workspace = true }
 kms-core = { workspace = true }

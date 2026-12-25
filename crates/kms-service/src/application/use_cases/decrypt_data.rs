@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use serde_json::json;
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        crypto::{EncryptedPrivateKey, KmsCryptoService},
+        crypto::{EncryptedEnvelope, KmsCryptoService},
         keys::models::ServiceId,
     },
     errors::AppResult,
@@ -19,7 +20,8 @@ use crate::{
 pub struct DecryptDataInput {
     pub caller_service: ServiceId,
     pub target_service: ServiceId,
-    pub encrypted: EncryptedPrivateKey,
+    pub purpose: EncryptionPurpose,
+    pub encrypted: EncryptedEnvelope,
 }
 
 pub struct DecryptDataUseCase<C, A>
@@ -73,7 +75,21 @@ where
             return Err(crate::errors::AppError::Forbidden);
         }
 
-        match self.crypto.decrypt_private_key(&input.encrypted).await {
+        let binding = match input.purpose {
+            EncryptionPurpose::ApplicationData => format!(
+                "caller:{}:target:{}",
+                input.caller_service.0, input.target_service.0
+            ),
+            EncryptionPurpose::WrappedDek => format!("service:{}", input.caller_service.0),
+            _ => {
+                return Err(crate::errors::AppError::ValidationError(
+                    "This decrypt endpoint does not support the requested ciphertext purpose"
+                        .into(),
+                ));
+            }
+        };
+        let context = CiphertextContext::new(input.purpose, binding);
+        match self.crypto.decrypt(&input.encrypted, context).await {
             Ok(data) => {
                 self.audit_service
                     .record_success_for_target(

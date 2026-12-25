@@ -1,4 +1,5 @@
 use crate::errors::{AppError, AppResult};
+use kms_core::crypto::envelope::CiphertextContext;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
 
 /// vHSM boundary is a local Unix domain socket trust boundary. The socket path is not an
@@ -132,16 +133,25 @@ impl VhsmClient {
         }
     }
 
-    pub async fn encrypt(&self, plaintext: &[u8]) -> AppResult<Vec<u8>> {
-        self.encrypt_with_version(plaintext)
+    pub async fn encrypt(
+        &self,
+        plaintext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<Vec<u8>> {
+        self.encrypt_with_version(plaintext, context)
             .await
             .map(|(ciphertext, _)| ciphertext)
     }
 
-    pub async fn encrypt_with_version(&self, plaintext: &[u8]) -> AppResult<(Vec<u8>, i32)> {
+    pub async fn encrypt_with_version(
+        &self,
+        plaintext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<(Vec<u8>, i32)> {
         let req = HsmRequest::Encrypt {
             key_id: "master_key".to_string(),
             key_version: None,
+            context,
             plaintext: plaintext.to_vec(),
         };
 
@@ -160,8 +170,12 @@ impl VhsmClient {
         }
     }
 
-    pub async fn decrypt(&self, ciphertext: &[u8]) -> AppResult<Vec<u8>> {
-        self.decrypt_with_version(ciphertext, None)
+    pub async fn decrypt(
+        &self,
+        ciphertext: &[u8],
+        context: CiphertextContext,
+    ) -> AppResult<Vec<u8>> {
+        self.decrypt_with_version(ciphertext, None, context)
             .await
             .map(|(plaintext, _)| plaintext)
     }
@@ -170,6 +184,7 @@ impl VhsmClient {
         &self,
         ciphertext: &[u8],
         expected_version: Option<i32>,
+        context: CiphertextContext,
     ) -> AppResult<(Vec<u8>, i32)> {
         let expected_version = expected_version
             .map(|version| {
@@ -182,6 +197,7 @@ impl VhsmClient {
         let req = HsmRequest::Decrypt {
             key_id: "master_key".to_string(),
             key_version: expected_version,
+            context,
             ciphertext: ciphertext.to_vec(),
         };
 

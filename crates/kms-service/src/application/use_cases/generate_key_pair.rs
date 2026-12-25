@@ -10,7 +10,7 @@ use crate::{
             models::{AuditAction, AuditLog, AuditStatus, RequestContext},
             service::AuditService,
         },
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, KeyPairEntity, KeyPurpose, ServiceId},
             repository::KeyRepository,
@@ -123,7 +123,10 @@ where
         // DODANO: .await
         let encrypted_private_key = self
             .crypto_service
-            .encrypt_private_key(generated_pair.private_key_bytes.as_bytes())
+            .encrypt(
+                generated_pair.private_key_bytes.as_bytes(),
+                key_material_context(&input.service_id.0, input.algorithm, version),
+            )
             .await?;
 
         let target_service = input.service_id.clone();

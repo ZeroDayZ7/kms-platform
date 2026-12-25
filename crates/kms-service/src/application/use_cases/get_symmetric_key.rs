@@ -9,7 +9,7 @@ use crate::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, ServiceId},
             repository::KeyRepository,
@@ -157,7 +157,14 @@ where
 
         let decrypted = self
             .crypto_service
-            .decrypt_private_key(&key_entity.encrypted_private_key)
+            .decrypt(
+                &key_entity.encrypted_private_key,
+                key_material_context(
+                    &key_entity.service_id.0,
+                    key_entity.algorithm,
+                    key_entity.version,
+                ),
+            )
             .await?;
 
         let preload_enabled = self
