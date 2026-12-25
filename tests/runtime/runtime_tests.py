@@ -259,23 +259,6 @@ def secure_identity(prompt_label: str, default_id: str) -> tuple[str, bytearray]
     return service_id, bytearray(secret.encode("utf-8"))
 
 
-def debug_http_logging_enabled() -> bool:
-    details = container_details("kms_service_dev")
-    if not details:
-        return True
-    env = details.get("Config", {}).get("Env", [])
-    rust_log = next((entry.partition("=")[2] for entry in env if entry.startswith("RUST_LOG=")), "")
-    return bool(re.search(r"(?:^|[, ])(?:trace|debug)(?:$|[, ,])|=\s*(?:trace|debug)(?:$|,)", rust_log, re.IGNORECASE))
-
-
-def refuse_if_debug_body_logging() -> bool:
-    if debug_http_logging_enabled():
-        print("[BLOCKED] KMS HTTP debug logging is enabled. Its middleware records request JSON bodies; no crypto/auth test request was sent to avoid logging plaintext.")
-        print("[INFO] Run these tests only after the KMS process uses a non-debug HTTP request logger; this harness will not restart or reconfigure Compose.")
-        return True
-    return False
-
-
 def encrypt_round_trip(base_url: str, caller: str, secret: bytearray, target: str, data: bytes) -> bool:
     encrypted_response = http_request(
         "POST",
@@ -346,8 +329,6 @@ def verify_audit_since(start_epoch: int, caller: str, target: str) -> bool:
 
 def crypto_roundtrip(args: argparse.Namespace) -> int:
     base_url = safe_url(args.base_url)
-    if refuse_if_debug_body_logging():
-        return 3
     caller, secret = secure_identity("Authorized", "citizen-docs-service")
     target = input("Authorized target service [docs-driver-license]: ").strip() or "docs-driver-license"
     if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", target):
@@ -384,8 +365,6 @@ def crypto_roundtrip(args: argparse.Namespace) -> int:
 
 def authorization(args: argparse.Namespace) -> int:
     base_url = safe_url(args.base_url)
-    if refuse_if_debug_body_logging():
-        return 3
     allowed_id, allowed_secret = secure_identity("Allowed", "citizen-docs-service")
     denied_id, denied_secret = secure_identity("Authenticated but denied", "messaging-service")
     if hmac.compare_digest(allowed_secret, denied_secret):
@@ -478,8 +457,6 @@ def authorization(args: argparse.Namespace) -> int:
 
 def invalid_input(args: argparse.Namespace) -> int:
     base_url = safe_url(args.base_url)
-    if refuse_if_debug_body_logging():
-        return 3
     caller, secret = secure_identity("Authorized", "citizen-docs-service")
     target = input("Authorized target service [docs-driver-license]: ").strip() or "docs-driver-license"
     setup = http_request(

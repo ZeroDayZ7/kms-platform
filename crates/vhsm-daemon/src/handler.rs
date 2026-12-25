@@ -1,15 +1,3 @@
-#![allow(unused_imports)]
-#![allow(dead_code)]
-#![allow(unused_variables)]
-#![allow(clippy::type_complexity)]
-#![allow(clippy::items_after_test_module)]
-#![allow(clippy::needless_return)]
-#![allow(clippy::collapsible_if)]
-#![allow(clippy::redundant_locals)]
-#![allow(clippy::too_many_lines)]
-
-#[cfg(any(unix, test))]
-use base64::Engine;
 #[cfg(any(unix, test))]
 use std::sync::Arc;
 
@@ -21,235 +9,24 @@ use crate::state::{PendingMasterKey, PreparedMasterKeyring};
 #[cfg(any(unix, test))]
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 #[cfg(any(unix, test))]
-use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus, MasterKeyVersionMetadata};
+use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
 #[cfg(any(unix, test))]
 use subtle::ConstantTimeEq;
 #[cfg(any(unix, test))]
 use zeroize::Zeroizing;
 
 #[cfg(any(unix, test))]
-mod local_crypto {
-    #[cfg(not(test))]
-    pub use crate::crypto::*;
-
-    #[cfg(test)]
-    pub mod test_impl {
-        use aes_gcm::{
-            Aes256Gcm, KeyInit, Nonce,
-            aead::{Aead, OsRng, rand_core::RngCore},
-        };
-        use kms_core::crypto::sss::{SecretShare, combine_shares, split_shares};
-        use std::collections::HashSet;
-        use zeroize::{Zeroize, Zeroizing};
-
-        pub fn generate_and_split_master_key(
-            total: u8,
-            threshold: u8,
-        ) -> Result<(Zeroizing<Vec<u8>>, Vec<(u8, String)>), String> {
-            let master_key = kms_core::crypto::keys::generate_master_key();
-            let raw_bytes = Zeroizing::new(master_key.as_bytes().to_vec());
-
-            let shares = split_shares(&master_key, total, threshold)
-                .map_err(|e| format!("Failed to split master key: {e}"))?;
-
-            Ok((raw_bytes, shares))
-        }
-
-        pub fn reconstruct_master_key(
-            shares: &[(u8, String)],
-        ) -> Result<Zeroizing<Vec<u8>>, String> {
-            if shares.is_empty() {
-                return Err("At least one share is required".to_string());
-            }
-
-            let mut seen_indices = HashSet::with_capacity(shares.len());
-            for (index, _) in shares {
-                if !seen_indices.insert(index) {
-                    return Err(format!("Duplicate share index detected: {index}"));
-                }
-            }
-
-            let mut secret_shares = shares
-                .iter()
-                .map(|(index, value)| SecretShare {
-                    index: *index,
-                    value: Zeroizing::new(value.clone()),
-                })
-                .collect::<Vec<_>>();
-
-            let recovered_raw = combine_shares(&secret_shares)
-                .map_err(|err| format!("Failed to reconstruct master key from shares: {err}"));
-
-            secret_shares.iter_mut().for_each(|s| s.value.zeroize());
-
-            let recovered = Zeroizing::new(recovered_raw?);
-
-            if recovered.len() != 32 {
-                return Err("Recovered master key must be 32 bytes".to_string());
-            }
-
-            Ok(recovered)
-        }
-
-        pub fn encrypt_bytes(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-
-            let mut nonce_bytes = Zeroizing::new([0u8; 12]);
-            OsRng.fill_bytes(nonce_bytes.as_mut());
-
-            let nonce = Nonce::from_slice(nonce_bytes.as_ref());
-
-            let mut ciphertext = cipher
-                .encrypt(nonce, plaintext)
-                .map_err(|err| format!("Encryption failed: {err}"))?;
-
-            let mut payload = nonce_bytes.to_vec();
-            payload.append(&mut ciphertext);
-
-            Ok(payload)
-        }
-
-        pub fn encrypt_versioned_bytes(
-            key: &[u8],
-            key_version: u32,
-            key_id: &str,
-            plaintext: &[u8],
-        ) -> Result<Vec<u8>, String> {
-            if key_version == 0 || key_id.is_empty() || key_id.len() > u16::MAX as usize {
-                return Err("Master key version and key identifier must be valid".to_string());
-            }
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-            let mut header = b"VKMS".to_vec();
-            header.push(2);
-            header.extend_from_slice(&key_version.to_be_bytes());
-            header.push(1);
-            header.extend_from_slice(&(key_id.len() as u16).to_be_bytes());
-            header.extend_from_slice(key_id.as_bytes());
-            let mut aad = header.clone();
-            aad.extend_from_slice(b"kms-wrapped-key");
-            let mut nonce_bytes = Zeroizing::new([0u8; 12]);
-            OsRng.fill_bytes(nonce_bytes.as_mut());
-            let nonce = Nonce::from_slice(nonce_bytes.as_ref());
-            let ciphertext = cipher
-                .encrypt(
-                    nonce,
-                    aes_gcm::aead::Payload {
-                        msg: plaintext,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|err| format!("Encryption failed: {err}"))?;
-            let mut payload = header;
-            payload.extend_from_slice(nonce_bytes.as_ref());
-            payload.extend_from_slice(&ciphertext);
-            Ok(payload)
-        }
-
-        pub fn decrypt_versioned_bytes(
-            key: &[u8],
-            expected_version: Option<u32>,
-            expected_key_id: &str,
-            payload: &[u8],
-        ) -> Result<(Zeroizing<Vec<u8>>, u32), String> {
-            if payload.len() < 40 || &payload[..4] != b"VKMS" || payload[4] != 2 || payload[9] != 1
-            {
-                return Err("Invalid versioned ciphertext envelope".to_string());
-            }
-            let version = u32::from_be_bytes(
-                payload[5..9]
-                    .try_into()
-                    .map_err(|_| "Invalid master key version header".to_string())?,
-            );
-            if version == 0 || expected_version.is_some_and(|expected| expected != version) {
-                return Err("Ciphertext master key version mismatch".to_string());
-            }
-            let key_id_len = u16::from_be_bytes([payload[10], payload[11]]) as usize;
-            let header_len = 12 + key_id_len;
-            if key_id_len == 0 || payload.len() < header_len + 28 {
-                return Err("Invalid ciphertext key identifier length".to_string());
-            }
-            let key_id = std::str::from_utf8(&payload[12..header_len])
-                .map_err(|_| "Ciphertext key identifier is not valid UTF-8".to_string())?;
-            if key_id != expected_key_id {
-                return Err("Ciphertext key identifier mismatch".to_string());
-            }
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-            let (header, rest) = payload.split_at(header_len);
-            let mut aad = header.to_vec();
-            aad.extend_from_slice(b"kms-wrapped-key");
-            let (nonce_bytes, ciphertext) = rest.split_at(12);
-            let nonce = Nonce::from_slice(nonce_bytes);
-            let plaintext = cipher
-                .decrypt(
-                    nonce,
-                    aes_gcm::aead::Payload {
-                        msg: ciphertext,
-                        aad: &aad,
-                    },
-                )
-                .map_err(|err| format!("Decryption failed: {err}"))?;
-            Ok((Zeroizing::new(plaintext), version))
-        }
-
-        pub fn version_from_envelope(payload: &[u8]) -> Result<u32, String> {
-            if payload.len() < 12 || &payload[..4] != b"VKMS" || payload[4] != 2 || payload[9] != 1
-            {
-                return Err("Invalid versioned ciphertext envelope".to_string());
-            }
-            let version = u32::from_be_bytes(
-                payload[5..9]
-                    .try_into()
-                    .map_err(|_| "Invalid master key version header".to_string())?,
-            );
-            if version == 0 {
-                return Err("Master key version must be greater than zero".to_string());
-            }
-            let key_id_len = u16::from_be_bytes([payload[10], payload[11]]) as usize;
-            if key_id_len == 0 || payload.len() < 12 + key_id_len + 28 {
-                return Err("Invalid ciphertext key identifier length".to_string());
-            }
-            Ok(version)
-        }
-
-        pub fn decrypt_bytes(key: &[u8], payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-            if payload.len() < 12 {
-                return Err("Ciphertext payload too short".to_string());
-            }
-
-            let cipher = Aes256Gcm::new_from_slice(key)
-                .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-
-            let (nonce_bytes, raw_ciphertext) = payload.split_at(12);
-            let nonce = Nonce::from_slice(nonce_bytes);
-
-            let plaintext = cipher
-                .decrypt(nonce, raw_ciphertext)
-                .map_err(|err| format!("Decryption failed: {err}"))?;
-
-            Ok(Zeroizing::new(plaintext))
-        }
-    }
-
-    #[cfg(test)]
-    pub use test_impl::*;
-}
-#[cfg(any(unix, test))]
-use local_crypto as crypto;
+use crate::crypto;
 
 #[cfg(any(unix, test))]
 use crate::state::VhsmState;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use p256::ecdsa::signature::DigestSigner;
 use sha2::Digest;
 use x509_parser::prelude::FromDer;
 
 // --- Minimal helpers for PEM/DER and cert building without external x509 crates ---
-#[allow(dead_code)]
 fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     match pem::parse(pem) {
         Ok(block) => Ok(block.contents().to_vec()),
@@ -257,7 +34,6 @@ fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     }
 }
 
-#[allow(dead_code)]
 fn build_root_ca_certificate_pem(
     _ca_tag: &str,
     common_name: &str,
@@ -302,7 +78,6 @@ fn build_root_ca_certificate_pem(
 // Deprecated: heuristic extraction removed. Use x509-parser to parse CSRs.
 // extract_spki_from_csr was removed to avoid fragile byte-scanning heuristics.
 
-#[allow(dead_code)]
 fn build_and_sign_certificate(
     _ca_sk_bytes: &[u8],
     _csr_der_or_spki: &[u8],
@@ -332,7 +107,6 @@ fn build_and_sign_certificate(
     };
     let verifying_key = signing_key.verifying_key();
     let public_point = verifying_key.to_encoded_point(false);
-    let spki_bytes = public_point.as_bytes();
     // Prepare SubjectPublicKeyInfo DER to embed into TBSCertificate.
     // If issuing from a CSR, extract SPKI from CSR DER; otherwise construct SPKI from CA public key.
     let subject_spki_der: Vec<u8> = if _is_csr {
@@ -518,17 +292,16 @@ fn build_and_sign_certificate(
 }
 
 #[cfg(any(unix, test))]
+type ReconstructedKeyring = (
+    Option<(u32, Zeroizing<Vec<u8>>)>,
+    std::collections::BTreeMap<u32, Zeroizing<Vec<u8>>>,
+    std::collections::BTreeMap<u32, PendingMasterKey>,
+);
+
 fn reconstruct_manifest_keyring(
     manifest: &KeyringManifest,
     versions: &[MasterKeyShares],
-) -> Result<
-    (
-        Option<(u32, Zeroizing<Vec<u8>>)>,
-        std::collections::BTreeMap<u32, Zeroizing<Vec<u8>>>,
-        std::collections::BTreeMap<u32, PendingMasterKey>,
-    ),
-    String,
-> {
+) -> Result<ReconstructedKeyring, String> {
     use std::collections::{BTreeMap, HashSet};
 
     if manifest.format_version != 1 || manifest.keyring_id.is_nil() || manifest.generation == 0 {
@@ -1349,15 +1122,15 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
 
             let root_key_version = guard.active_key_version;
             let expected_kek_version = 1u32;
-            if let Some(requested_version) = kek_version {
-                if requested_version != expected_kek_version {
-                    return HsmResponse::Error {
-                        code: 409,
-                        message: format!(
-                            "Requested KEK version {requested_version} does not match active KEK version {expected_kek_version}"
-                        ),
-                    };
-                }
+            if let Some(requested_version) = kek_version
+                && requested_version != expected_kek_version
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: format!(
+                        "Requested KEK version {requested_version} does not match active KEK version {expected_kek_version}"
+                    ),
+                };
             }
 
             if !matches!(algorithm.trim(), "AES256GCM") {
@@ -1434,16 +1207,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            use p256::ecdsa::SigningKey;
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            use rand::rngs::OsRng;
-
-            let signing_key = SigningKey::random(&mut OsRng);
-            let private_bytes = signing_key.to_bytes();
-            let private_vec = Zeroizing::new(private_bytes.to_vec());
-            let verifying_key = signing_key.verifying_key();
-            let public_key_sec1 = verifying_key.to_encoded_point(false).as_bytes().to_vec();
-
             let cert_material =
                 match build_root_ca_certificate_pem(&ca_tag, &common_name, validity_days) {
                     Ok(material) => material,
@@ -1456,8 +1219,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             let (cert_private_bytes, cert_public_key, cert_pem) = cert_material;
             let cert_private_vec = Zeroizing::new(cert_private_bytes);
-            let cert_public_key = cert_public_key;
-            let cert_pem = cert_pem;
 
             let guard2 = state.read().await;
             let Some(root_key) = guard2.master_key.as_ref() else {
@@ -1467,20 +1228,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             };
             let version = guard2.active_key_version;
-            let wrapped = match crypto::encrypt_versioned_bytes(
-                root_key.as_ref(),
-                version,
-                &format!("root-ca:{ca_tag}"),
-                private_vec.as_ref(),
-            ) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
 
             let encrypted_private_key = match crypto::encrypt_versioned_bytes(
                 root_key.as_ref(),
@@ -1615,12 +1362,10 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                         certificate_pem: cert_pem,
                     }
                 }
-                Err(_e) => {
-                    return HsmResponse::Error {
-                        code: 400,
-                        message: "Failed to parse CSR as PKCS#10".to_string(),
-                    };
-                }
+                Err(_e) => HsmResponse::Error {
+                    code: 400,
+                    message: "Failed to parse CSR as PKCS#10".to_string(),
+                },
             }
         }
 
@@ -1709,16 +1454,16 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 }
             };
 
-            if let Some(req_ver) = key_version {
-                if req_ver != guard.active_key_version {
-                    return HsmResponse::Error {
-                        code: 409,
-                        message: format!(
-                            "Requested key version {req_ver} does not match active key version {}",
-                            guard.active_key_version
-                        ),
-                    };
-                }
+            if let Some(req_ver) = key_version
+                && req_ver != guard.active_key_version
+            {
+                return HsmResponse::Error {
+                    code: 409,
+                    message: format!(
+                        "Requested key version {req_ver} does not match active key version {}",
+                        guard.active_key_version
+                    ),
+                };
             }
 
             let version = guard.active_key_version;
@@ -1763,15 +1508,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 };
             }
 
-            use p256::ecdsa::SigningKey;
-            use p256::elliptic_curve::sec1::ToEncodedPoint;
-            use rand::rngs::OsRng;
-
-            let signing_key = SigningKey::random(&mut OsRng);
-            let private_bytes = signing_key.to_bytes();
-            let private_vec = Zeroizing::new(private_bytes.to_vec());
-            let verifying_key = signing_key.verifying_key();
-            let public_key_sec1 = verifying_key.to_encoded_point(false).as_bytes().to_vec();
             let cert_material = match build_root_ca_certificate_pem("root", "kms-root-ca", 365 * 20)
             {
                 Ok(material) => material,

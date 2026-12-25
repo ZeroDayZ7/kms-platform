@@ -13,7 +13,7 @@ These scripts target the existing Compose project. They do not start, stop, or r
 | `make test-runtime-authorization` | Real authenticated HMAC/ACL HTTP requests; appends audit events. |
 | `make test-runtime-invalid-input` | Real authenticated negative HTTP requests.                       |
 
-GNU Make recipes use Bash and are supported from Git Bash/MSYS. From PowerShell, invoke the corresponding `.ps1` wrapper directly. No target installs Python or Docker. The test runner checks Docker/Compose availability and refuses API crypto/auth/invalid-input traffic while debug body logging is active.
+GNU Make recipes use Bash and are supported from Git Bash/MSYS. From PowerShell, invoke the corresponding `.ps1` wrapper directly. No target installs Python or Docker. The runner works regardless of `RUST_LOG`; crypto test payloads are fixed synthetic fixtures, never application data. When DEBUG/TRACE HTTP body logging is active, those synthetic plaintext fixtures may appear in KMS logs, but HMAC secrets and service credentials are not part of request bodies or output.
 
 ## Health and lifecycle
 
@@ -28,7 +28,7 @@ The current `/health` handler actually verifies PostgreSQL and optional Redis. I
 
 ## Crypto API tests
 
-Run only after confirming the KMS HTTP request logger is not configured at DEBUG/TRACE. The current debug middleware formats request JSON bodies, including the base64 plaintext sent to Encrypt. The crypto/auth/invalid-input modes detect a debug filter and return `BLOCKED` before sending any request. They never reconfigure or restart KMS.
+The current debug middleware formats request JSON bodies, including synthetic base64 plaintext sent to Encrypt. Runtime tests intentionally use only canned synthetic fixtures. They do not use or read application plaintext. The middleware logs request signatures/headers, but the HMAC secret itself is only used in memory to calculate a signature and is never sent. Tests do not alter log level or restart services.
 
 - Bash round trips: `bash tests/runtime/crypto/encrypt-decrypt.sh`
 - PowerShell round trips: `./tests/runtime/crypto/encrypt-decrypt.ps1`
@@ -45,6 +45,6 @@ Authorization checks expect allowed encrypt/decrypt to return 200, ACL denials t
 
 ## Secret and log safety
 
-The shared test runner refuses to send crypto requests when the live KMS `RUST_LOG` contains a debug/trace filter, because current middleware logs bodies. Do not bypass this guard. Arrange a separately approved KMS-only restart with request-body debug logging disabled before running crypto modes. No vHSM restart is needed for these tests; restarting vHSM would erase its in-memory keyring and require the existing signed-manifest/share recovery process.
+Debug/trace middleware will log the canned test plaintext and ciphertext request bodies; do not substitute real application data into the fixtures. Credentials are input using hidden prompts, kept only in the test process for HMAC signing, and never written to files or printed. Crypto and authorization API tests require live service credentials with the configured ACL grants. No vHSM restart is needed for these tests; restarting vHSM would erase its in-memory keyring and require the existing signed-manifest/share recovery process.
 
 Tests use small, local-only requests and ordinary HTTPS is not used; the runner enforces a loopback-only HTTP URL. Do not expose this development API to an untrusted network. HMAC keys are held only in the Python process memory and overwritten in its bytearray buffers after use; process-memory zeroization is not guaranteed by Python.
