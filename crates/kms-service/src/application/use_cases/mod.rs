@@ -15,6 +15,9 @@ pub mod rotate_key;
 pub mod sign_data;
 pub mod sign_intermediate_ca;
 
+#[cfg(test)]
+mod crypto_authorization_tests;
+
 pub use decrypt_data::*;
 pub use encrypt_data::*;
 pub use generate_data_key::*;

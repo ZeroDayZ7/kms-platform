@@ -31,9 +31,9 @@ where
         ctx: &RequestContext,
         action: AuditAction,
         status: AuditStatus,
+        target_service: Option<&crate::domain::keys::models::ServiceId>,
         details: Option<Value>,
         reason: Option<String>,
-        algorithm: KeyAlgorithm,
     ) -> AppResult<()> {
         let metadata = AuditLog::sanitize_details(details)
             .map(|value| serde_json::to_string(&value))
@@ -44,9 +44,11 @@ where
         let audit_log = AuditLog::new(
             uuid::Uuid::now_v7(),
             ctx.actor_id.clone(),
-            ctx.actor_id.clone(),
+            target_service
+                .cloned()
+                .unwrap_or_else(|| ctx.actor_id.clone()),
             action,
-            algorithm,
+            KeyAlgorithm::AES256GCM,
             status,
             reason,
             Some(ctx.operation_id.clone()),
@@ -65,13 +67,24 @@ where
         action: AuditAction,
         details: Option<Value>,
     ) -> AppResult<()> {
+        self.record_internal(ctx, action, AuditStatus::Success, None, details, None)
+            .await
+    }
+
+    pub async fn record_success_for_target(
+        &self,
+        ctx: &RequestContext,
+        action: AuditAction,
+        target_service: &crate::domain::keys::models::ServiceId,
+        details: Option<Value>,
+    ) -> AppResult<()> {
         self.record_internal(
             ctx,
             action,
             AuditStatus::Success,
+            Some(target_service),
             details,
             None,
-            KeyAlgorithm::AES256GCM,
         )
         .await
     }
@@ -82,15 +95,8 @@ where
         action: AuditAction,
         details: Option<Value>,
     ) -> AppResult<()> {
-        self.record_internal(
-            ctx,
-            action,
-            AuditStatus::Recorded,
-            details,
-            None,
-            KeyAlgorithm::AES256GCM,
-        )
-        .await
+        self.record_internal(ctx, action, AuditStatus::Recorded, None, details, None)
+            .await
     }
 
     pub async fn record_failure(
@@ -105,9 +111,29 @@ where
             ctx,
             action,
             AuditStatus::Failure,
+            None,
             safe_details,
             sanitized,
-            KeyAlgorithm::AES256GCM,
+        )
+        .await
+    }
+
+    pub async fn record_failure_for_target(
+        &self,
+        ctx: &RequestContext,
+        action: AuditAction,
+        target_service: &crate::domain::keys::models::ServiceId,
+        reason: String,
+    ) -> AppResult<()> {
+        let sanitized = AuditLog::sanitize_reason(Some(&reason));
+        let safe_details = sanitized.clone().map(Value::String);
+        self.record_internal(
+            ctx,
+            action,
+            AuditStatus::Failure,
+            Some(target_service),
+            safe_details,
+            sanitized,
         )
         .await
     }
@@ -124,9 +150,29 @@ where
             ctx,
             action,
             AuditStatus::AccessDenied,
+            None,
             safe_details,
             sanitized,
-            KeyAlgorithm::AES256GCM,
+        )
+        .await
+    }
+
+    pub async fn record_access_denied_for_target(
+        &self,
+        ctx: &RequestContext,
+        action: AuditAction,
+        target_service: &crate::domain::keys::models::ServiceId,
+        reason: &str,
+    ) -> AppResult<()> {
+        let sanitized = AuditLog::sanitize_reason(Some(reason));
+        let safe_details = sanitized.clone().map(Value::String);
+        self.record_internal(
+            ctx,
+            action,
+            AuditStatus::AccessDenied,
+            Some(target_service),
+            safe_details,
+            sanitized,
         )
         .await
     }
@@ -143,9 +189,9 @@ where
             ctx,
             action,
             AuditStatus::ValidationFailure,
+            None,
             safe_details,
             sanitized,
-            KeyAlgorithm::AES256GCM,
         )
         .await
     }

@@ -70,6 +70,16 @@ allowed_access = [
 [acl.services.identity-service]
 service_id = "identity-service"
 secret = "super-long-random-secret-for-identity-service-hmac-64-bytes"
+allowed_crypto = [
+    { target_service = "identity-citizen-key", operation = "Encrypt" },
+    { target_service = "identity-citizen-key", operation = "Decrypt" },
+    { target_service = "identity-agreements-key", operation = "Encrypt" },
+    { target_service = "identity-agreements-key", operation = "Decrypt" },
+    { target_service = "identity-phone-key", operation = "Encrypt" },
+    { target_service = "identity-phone-key", operation = "Decrypt" },
+    { target_service = "identity-email-key", operation = "Encrypt" },
+    { target_service = "identity-email-key", operation = "Decrypt" },
+]
 allowed_access = [
  # Szyfrowanie danymi symetrycznymi (AES256GCM)
     { target_service = "identity-service", algorithm = "AES256GCM", access_level = "GenerateDataKey", preload = false },
@@ -96,6 +106,14 @@ allowed_access = [
 [acl.services.citizen-docs-service]
 service_id = "citizen-docs-service"
 secret = "super-long-random-secret-for-docs-service-hmac-64-bytes"
+allowed_crypto = [
+    { target_service = "docs-id-cards", operation = "Encrypt" },
+    { target_service = "docs-id-cards", operation = "Decrypt" },
+    { target_service = "docs-driver-license", operation = "Encrypt" },
+    { target_service = "docs-driver-license", operation = "Decrypt" },
+    { target_service = "docs-passport", operation = "Encrypt" },
+    { target_service = "docs-passport", operation = "Decrypt" },
+]
 allowed_access = [
     # 1) Uprawnienie domenowe usługi do generowania DEK dla Envelope Encryption
     { target_service = "citizen-docs-service", algorithm = "AES256GCM", access_level = "GenerateDataKey", preload = false },

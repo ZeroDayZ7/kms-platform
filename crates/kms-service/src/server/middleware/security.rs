@@ -51,6 +51,21 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>, crate::errors::AppError
         .map_err(|_| crate::errors::AppError::Unauthorized)
 }
 
+fn verify_hmac_signature(
+    secret: &[u8],
+    payload: &[u8],
+    supplied_signature: &str,
+) -> Result<bool, ()> {
+    let mut mac = HmacSha256::new_from_slice(secret).map_err(|_| ())?;
+    mac.update(payload);
+    let expected_signature = hex::encode(mac.finalize().into_bytes());
+    Ok(supplied_signature
+        .as_bytes()
+        .ct_eq(expected_signature.as_bytes())
+        .unwrap_u8()
+        == 1)
+}
+
 pub async fn hmac_security_middleware(
     State(state): State<AppState>,
     req: Request<Body>,
@@ -176,21 +191,17 @@ pub async fn hmac_security_middleware(
     };
 
     // Validate HMAC signature
-    let mut mac = match HmacSha256::new_from_slice(service_cfg.secret.as_bytes()) {
-        Ok(m) => m,
-        Err(_) => {
+    let signature_valid = match verify_hmac_signature(
+        service_cfg.secret.as_bytes(),
+        payload.as_bytes(),
+        signature_hex,
+    ) {
+        Ok(valid) => valid,
+        Err(()) => {
             return crate::errors::AppError::Internal("HMAC init failed".into()).into_response();
         }
     };
-    mac.update(payload.as_bytes());
-    let expected_signature = hex::encode(mac.finalize().into_bytes());
-
-    if signature_hex
-        .as_bytes()
-        .ct_eq(expected_signature.as_bytes())
-        .unwrap_u8()
-        != 1
-    {
+    if !signature_valid {
         tracing::error!(service = %service_name, "HMAC verification failed");
         return crate::errors::AppError::Unauthorized.into_response();
     }
@@ -238,4 +249,21 @@ pub fn create_security_headers_layer() -> SecurityHeadersLayer {
             HeaderName::from_static("x-xss-protection"),
             HeaderValue::from_static("1; mode=block"),
         ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HmacSha256, Mac, verify_hmac_signature};
+
+    #[test]
+    fn caller_id_claim_does_not_authorize_with_another_callers_key() {
+        let payload = b"POST:/api/v1/encrypt:timestamp:nonce:body-hash";
+        let mut caller_a_mac = HmacSha256::new_from_slice(b"caller-a-secret").unwrap();
+        caller_a_mac.update(payload);
+        let caller_a_signature = hex::encode(caller_a_mac.finalize().into_bytes());
+
+        assert!(verify_hmac_signature(b"caller-a-secret", payload, &caller_a_signature).unwrap());
+        assert!(!verify_hmac_signature(b"caller-b-secret", payload, &caller_a_signature).unwrap());
+        assert!(!verify_hmac_signature(b"caller-a-secret", payload, "invalid-signature").unwrap());
+    }
 }

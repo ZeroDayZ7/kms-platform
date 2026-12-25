@@ -49,6 +49,7 @@ uuid = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+reqwest = { workspace = true }
 tokio = { workspace = true }
 toml = { workspace = true }
 tempfile = { workspace = true }

@@ -363,10 +363,12 @@ impl AppState {
         let encrypt_data_use_case = Arc::new(EncryptDataUseCase::new(
             crypto_service.clone(),
             audit_service.clone(),
+            compiled_acl.clone(),
         ));
         let decrypt_data_use_case = Arc::new(DecryptDataUseCase::new(
             crypto_service.clone(),
             audit_service.clone(),
+            compiled_acl.clone(),
         ));
 
         let generate_data_key_use_case = Arc::new(GenerateDataKeyUseCase::new(
