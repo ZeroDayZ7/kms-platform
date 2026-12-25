@@ -136,6 +136,7 @@ pub enum HsmResponse {
         initialized: bool,
         keyring_loaded: bool,
         active_key_version: u32,
+        pending_key_versions: Vec<u32>,
     },
     PendingMasterKeyGenerated {
         ceremony_id: uuid::Uuid,

@@ -1,13 +1,12 @@
 use anyhow::{Context, anyhow, bail};
 use clap::{Parser, Subcommand};
 use kms_db::DatabaseConfig;
-use sqlx::{PgPool, Row, postgres::PgPoolOptions};
+use sqlx::{PgPool, Postgres, Row, pool::PoolConnection, postgres::PgPoolOptions};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Duration;
-use tokio::runtime::Handle;
 use tokio::time::sleep;
 use tracing::{error, info, warn};
 
@@ -54,41 +53,51 @@ struct AppliedMigration {
     version: i64,
     description: String,
     installed_at: Option<String>,
+    success: bool,
 }
 
 struct AdvisoryLockGuard {
-    pool: PgPool,
+    connection: Option<PoolConnection<Postgres>>,
     key: i64,
 }
 
 impl AdvisoryLockGuard {
     async fn acquire(pool: &PgPool, key: i64) -> anyhow::Result<Self> {
+        let mut connection = pool
+            .acquire()
+            .await
+            .context("Failed to acquire a dedicated PostgreSQL connection for migrations")?;
         sqlx::query("SELECT pg_advisory_lock($1)")
             .bind(key)
-            .execute(pool)
+            .execute(&mut *connection)
             .await
             .with_context(|| format!("Failed to acquire PostgreSQL advisory lock {key:#x}"))?;
 
         Ok(Self {
-            pool: pool.clone(),
+            connection: Some(connection),
             key,
         })
     }
-}
 
-impl Drop for AdvisoryLockGuard {
-    fn drop(&mut self) {
-        let pool = self.pool.clone();
-        let key = self.key;
-
-        if let Ok(handle) = Handle::try_current() {
-            handle.spawn(async move {
-                let _ = sqlx::query("SELECT pg_advisory_unlock($1)")
-                    .bind(key)
-                    .execute(&pool)
-                    .await;
-            });
+    async fn release(mut self) -> anyhow::Result<()> {
+        let mut connection = self
+            .connection
+            .take()
+            .ok_or_else(|| anyhow!("PostgreSQL advisory lock connection is unavailable"))?;
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(self.key)
+            .fetch_one(&mut *connection)
+            .await
+            .with_context(|| {
+                format!("Failed to release PostgreSQL advisory lock {:#x}", self.key)
+            })?;
+        if !unlocked {
+            bail!(
+                "PostgreSQL advisory lock {:#x} was not held by its connection",
+                self.key
+            );
         }
+        Ok(())
     }
 }
 
@@ -143,8 +152,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
                 }
             };
 
-            drop(lock);
-            result
+            let unlock_result = lock.release().await;
+            match (result, unlock_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(error), Ok(())) => Err(error),
+                (Ok(()), Err(unlock_error)) => Err(unlock_error),
+                (Err(error), Err(unlock_error)) => Err(error.context(format!(
+                    "Also failed to release the PostgreSQL advisory lock: {unlock_error:#}"
+                ))),
+            }
         }
     }
 }
@@ -199,6 +215,20 @@ async fn run_migration_command(
 ) -> anyhow::Result<()> {
     let local_migrations = list_local_migrations(migration_dir)?;
     let applied = fetch_applied_migrations(pool).await?;
+    let failed: Vec<_> = applied
+        .iter()
+        .filter(|migration| !migration.success)
+        .collect();
+    if !failed.is_empty() {
+        let versions = failed
+            .iter()
+            .map(|migration| migration.version.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        bail!(
+            "Migration history contains failed version(s) {versions}; refusing an automatic retry. Inspect the migration and database state first."
+        );
+    }
     let applied_by_version: HashMap<i64, AppliedMigration> = applied
         .iter()
         .map(|migration| (migration.version, migration.clone()))
@@ -206,7 +236,11 @@ async fn run_migration_command(
 
     let pending: Vec<_> = local_migrations
         .iter()
-        .filter(|migration| !applied_by_version.contains_key(&migration.version))
+        .filter(|migration| {
+            applied_by_version
+                .get(&migration.version)
+                .is_none_or(|applied| !applied.success)
+        })
         .cloned()
         .collect();
 
@@ -225,12 +259,11 @@ async fn run_migration_command(
 
     if pending.is_empty() {
         println!("✅ No pending migrations to apply.");
-        return Ok(());
-    }
-
-    println!("🚀 Applying {} migration(s)...", pending.len());
-    for migration in &pending {
-        println!("  - {} ({})", migration.version, migration.description);
+    } else {
+        println!("🚀 Applying {} migration(s)...", pending.len());
+        for migration in &pending {
+            println!("  - {} ({})", migration.version, migration.description);
+        }
     }
 
     let migrator = sqlx::migrate::Migrator::new(migration_dir)
@@ -266,9 +299,11 @@ async fn print_status(
 
     println!("\nApplied migrations:");
     let mut applied_count = 0;
+    let mut failed_count = 0;
     for migration in &applied {
         println!(
-            "  ✅ {} | {} | {}",
+            "  {} {} | {} | {}",
+            if migration.success { "✅" } else { "❌" },
             migration.version,
             migration.description,
             migration
@@ -276,7 +311,11 @@ async fn print_status(
                 .clone()
                 .unwrap_or_else(|| "n/a".to_owned())
         );
-        applied_count += 1;
+        if migration.success {
+            applied_count += 1;
+        } else {
+            failed_count += 1;
+        }
     }
     if applied_count == 0 {
         println!("  (none)");
@@ -285,7 +324,10 @@ async fn print_status(
     println!("\nPending migrations:");
     let mut pending_count = 0;
     for migration in &local_migrations {
-        if applied_by_version.contains_key(&migration.version) {
+        if applied_by_version
+            .get(&migration.version)
+            .is_some_and(|applied| applied.success)
+        {
             continue;
         }
         println!("  ⏳ {} | {}", migration.version, migration.description);
@@ -296,9 +338,10 @@ async fn print_status(
     }
 
     println!(
-        "\nTotal local migrations: {} | applied: {} | pending: {}",
+        "\nTotal local migrations: {} | applied: {} | failed: {} | pending: {}",
         local_migrations.len(),
-        applied.len(),
+        applied_count,
+        failed_count,
         pending_count
     );
     Ok(())
@@ -338,7 +381,7 @@ fn list_local_migrations(migration_dir: &Path) -> anyhow::Result<Vec<LocalMigrat
 
 async fn fetch_applied_migrations(pool: &PgPool) -> anyhow::Result<Vec<AppliedMigration>> {
     let rows = match sqlx::query(
-        "SELECT version, description, installed_at FROM _sqlx_migrations ORDER BY version ASC",
+        "SELECT version, description, installed_on::text AS installed_at, success FROM public._sqlx_migrations ORDER BY version ASC",
     )
     .fetch_all(pool)
     .await
@@ -360,11 +403,13 @@ async fn fetch_applied_migrations(pool: &PgPool) -> anyhow::Result<Vec<AppliedMi
         let version: i64 = row.try_get("version")?;
         let description: String = row.try_get("description")?;
         let installed_at: Option<String> = row.try_get("installed_at")?;
+        let success: bool = row.try_get("success")?;
 
         migrations.push(AppliedMigration {
             version,
             description,
             installed_at,
+            success,
         });
     }
 

@@ -1,118 +1,61 @@
 # KMS Platform
 
-Rust-based Key Management System for managing cryptographic keys, credentials, and key lifecycle without keeping master keys in application configuration or databases.
-
-KMS is built as a microservice platform with an isolated vHSM, Shamir's Secret Sharing ceremonies, and upstream Public Key Infrastructure (PKI) authority integration.
-
-## Workspace
-
-| Component                           | Role           | Description                                                                                                           |
-| ----------------------------------- | -------------- | --------------------------------------------------------------------------------------------------------------------- |
-| **`kms-core`**                      | Library        | Shared domain models, cryptography, Shamir's Secret Sharing, and IPC protocol.                                        |
-| **`kms-db`**                        | Library        | Database access layer and repositories used by KMS services.                                                          |
-| **`kms-service`**                   | API Service    | Manages keys, KEKs, DEKs, credentials, rotation, and key versions.                                                    |
-| **`kms-migrate`**                   | Migration Tool | Applies database migrations and exits.                                                                                |
-| **`vhsm-daemon`**                   | vHSM           | Isolated process that keeps the master key in RAM and performs cryptographic operations.                              |
-| **`kms-ceremony-cli`**              | CLI            | Performs key ceremonies, unlocks the vHSM, and manages bootstrap operations.                                          |
-| **`vspire-kms-upstream-authority`** | Upstream CA    | Integrates with upstream Certificate Authorities to manage PKI trust chains and issue intermediate/leaf certificates. |
-
-## Architecture
-
-The system separates key management from applications that use the keys.
-
-- `kms-service` does not directly hold the master key when running in HSM mode.
-- `vhsm-daemon` keeps the master key in RAM and performs operations requiring it.
-- `vspire-kms-upstream-authority` handles communication and certificate signing requests with external or internal upstream Root/Intermediate CAs.
-- Communication with the vHSM uses a Unix domain socket and a length-prefixed IPC protocol.
-- Cryptographic keys are stored in encrypted/wrapped form rather than as plaintext master keys.
-- Key versions and lifecycle are managed by KMS.
-- Sensitive credentials can be provisioned and rotated through KMS.
-- Audit records are maintained for security-sensitive operations.
-
-## Master Key
-
-The master key is protected by the vHSM.
-
-The key is generated during a ceremony and split using **Shamir's Secret Sharing** into `N` shares with an `M-of-N` threshold.
-
-The vHSM is unlocked by providing the required number of valid shares through `kms-ceremony-cli`.
-
-The master key is never persisted to disk by the vHSM.
-
-## Startup Sequence
-
-After starting the platform, the initialization order is:
-
-1. **Migrate** — apply database migrations.
-2. **Unlock** — unlock the vHSM using the required Shamir shares.
-3. **Bootstrap** — import initial encrypted credentials, resources, and CA trust chains into KMS.
-
-Development commands:
-
-```bash
-make migrate-dev
-make unlock-dev
-make bootstrap-dev
-
-```
-
-Standard environment commands:
-
-```bash
-make migrate
-make unlock
-make bootstrap
-
-```
-
 ## Development
 
-The development environment uses Docker Compose with Rust `cargo run` and shared persistent Docker networks.
+Requirements: Docker Desktop with Compose v2, GNU Make in Git Bash/MSYS, `.env`, `.env.dev`, and the three local PostgreSQL secret files listed in [secrets/README.md](secrets/README.md). Set `ACL__SERVICES__KMS_CLI__SECRET` in `.env`; Compose does not fall back to a hard-coded HMAC secret. Do not put secret values in this file or terminal logs.
 
-```bash
+```sh
 make dev
-
 ```
 
-Development shutdown:
+`make dev` starts PostgreSQL and vHSM, waits for the PostgreSQL health check and vHSM socket, applies migrations, and reports the signed-keyring state. It starts `kms-service` only when the keyring is verified and `READY`. It never creates or replaces master keys, Shamir shares, or a keyring. For non-ready states it exits without starting the API and prints the next action.
 
-```bash
-make dev-down
+For a brand-new environment only, create the initial signed keyring interactively, restore it, then explicitly activate the pending version:
 
+```sh
+make init-dev
+make unlock-dev
+make activate-master-key-dev
+make bootstrap-keys-dev
+make dev
 ```
 
-The development shutdown removes Compose-managed volumes but leaves the shared external Docker networks intact.
+`init-dev` creates encrypted share files and `out/shares/keyring.json`; protect and back them up. Never rerun it to repair missing/corrupt files. It refuses to run if any file already exists in `out/shares`. For an existing environment, use its original manifest and shares, then run `make unlock-dev`; use `make dev-up` to start the API when ACL service keys already exist, or `make bootstrap-keys-dev` to explicitly ensure those keys before `make dev`. Normal `kms-service serve` only verifies existing keys and never generates replacements.
 
-## Security Model
+After the API is healthy, `make bootstrap-dev` optionally imports `out/bootstrap-secrets.json.enc`; it is separate from ACL key bootstrap. `make dev-status` reports manifest/share/vHSM state without changing it.
 
-The security model separates application services, secret management, upstream authority integration, and the master key.
+## Development commands
 
-Target architecture:
+| Command                                | Purpose                                                                    |
+| -------------------------------------- | -------------------------------------------------------------------------- |
+| `make dev`                             | Start PostgreSQL and vHSM, run migrations, report lifecycle state.         |
+| `make dev-infra`                       | Start PostgreSQL and vHSM and apply migrations; does not start KMS.        |
+| `make dev-status`                      | Read-only signed-manifest, share, and vHSM status.                         |
+| `make migrate-dev`                     | Apply pending PostgreSQL migrations.                                       |
+| `make migrate`                         | Alias for `make migrate-dev`.                                              |
+| `make init-dev`                        | Explicit initial Shamir ceremony; refuses existing shares/manifest.        |
+| `make unlock-dev`                      | Restore the existing signed keyring; safe to repeat when already loaded.   |
+| `make activate-master-key-dev`         | Explicitly activate a pending master-key version.                          |
+| `make bootstrap-keys-dev`              | Explicitly authorize the restored keyring and create any missing ACL keys. |
+| `make dev-up`                          | Start KMS after keyring preflight and wait for API health.                 |
+| `make bootstrap-dev`                   | Import the optional encrypted bootstrap file through KMS API.              |
+| `make ca-init-dev`, `make ca-load-dev` | Initialize/load Root CA through the authorized KMS API.                    |
+| `make dev-build`                       | Build development images without starting services.                        |
 
-```text
-Application Service
-       │
-       │ local IPC
-       ▼
- secret-agent
-       │
-       │ KMS API
-       ▼
-  kms-service ──────────► vspire-kms-upstream-authority (Upstream CA / PKI)
-       │
-       │ Unix IPC
-       ▼
-  vhsm-daemon
-       │
-       ▼
-   Master Key (RAM only)
+## Reset environment
 
-```
+- `make dev-down` stops Compose containers but **preserves database, vHSM, and other project volumes**. The configured shared Docker networks are external and remain in place.
+- `make dev-clean` removes Compose-managed volumes as well as containers. This deletes persistent development data. It was not run as part of this change.
 
-**`secret-agent`** is designed as a Rust-based sidecar running alongside application services. It provides services with secure access to secrets without requiring applications to manage sensitive credentials directly.
+The named external socket volumes are not removed by Compose `down -v`. Do not use `dev-clean` to troubleshoot an existing keyring or database.
 
-**`vspire-kms-upstream-authority`** bridges `kms-service` and upstream certificate authorities to enforce trust chain hierarchy, handle certificate signing requests (CSR), and maintain PKI identity integration.
+## Troubleshooting
 
-The `kms-service` manages keys, credentials, and their lifecycle, while `vhsm-daemon` provides the isolated cryptographic boundary and keeps the master key in RAM.
-
-The master key is not required to be present in application configuration, databases, or application environments. Operator access to the master key is strictly controlled through the Shamir Secret Sharing ceremony.
+- **`relation "keys"` / `relation "provisioned_credentials"` does not exist:** run `make migrate-dev` and check its exit status. KMS starts only after this step. Do not reset the volume to hide a migration/role problem.
+- **`relation "_sqlx_migrations"` does not exist:** this is normal before the first migration; `kms-migrate` handles an absent history table and creates it. If migration reports a permission error, check the migrator role and the local secret files. `scripts/init-user.sh` creates roles only when PostgreSQL initializes a new data directory; it is not replayed for an existing volume.
+- **`A signed keyring manifest is required for unseal`:** inspect `make dev-status`. For a genuinely new environment use `make init-dev`; otherwise restore the original `out/shares/keyring.json` and matching share files. Never generate replacement shares to work around a missing manifest.
+- **`INCOMPLETE_KEYRING`:** restore the original threshold shares for every manifest-listed version. Do not regenerate shares or edit/re-sign the manifest.
+- **`WAITING_FOR_UNSEAL`:** run `make unlock-dev`. **`ACTIVATION_REQUIRED`:** restore the pending keyring, then run `make activate-master-key-dev`. **`AWAITING_AUTHORIZATION`:** run `make bootstrap-keys-dev` to reconcile activation audit, authorize the restored manifest, and explicitly ensure ACL keys; then run `make dev`. If ACL keys are already present, `make dev-up` can start KMS directly.
+- **`vHSM keyring is sealed or has not been authorized`:** follow the reported status; authorization is performed by KMS only after migrations and activation-audit reconciliation. Do not bypass manifest verification.
+- **Repeated “keyring not restored” messages:** the wait is bounded. Run `make dev-status` and check that the daemon is running, the signed manifest matches the vHSM, and original shares are present. `make dev-up` also waits for the KMS `/health` endpoint.
+- **`make unlock-dev` exits 1:** the manifest may be missing, shares may be incomplete, or a share password/integrity check may have failed. The command does not create or replace shares.

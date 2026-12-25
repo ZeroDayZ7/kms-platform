@@ -58,7 +58,6 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tonic = { version = "0.13", features = ["transport", "prost"] }
 tonic-build = "0.13"
-tonic-health = "0.13"
 tower = "0.5"
 tower_governor = "0.8.0"
 tower-http = { version = "0.6", features = ["trace", "cors", "set-header"] }

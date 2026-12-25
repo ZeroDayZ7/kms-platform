@@ -349,7 +349,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             .context("Explicit ACL key bootstrap failed")?;
             shutdown_token.cancel();
             state.shutdown().await;
-            println!("Configured ACL keys are present. No Shamir shares or master keys were generated.");
+            println!(
+                "Configured ACL keys are present. No Shamir shares or master keys were generated."
+            );
         }
         Command::Rewrap {
             target_version,
@@ -400,7 +402,9 @@ async fn prepare_vhsm_for_kms(
         .context("vHSM has not restored the signed keyring; inspect `make dev-status` and run `make unlock-dev`")?;
     record_unlogged_master_key_activations(state, audit_repo, hsm_socket_path)
         .await
-        .context("Could not reconcile master-key activation audit or authorize the signed manifest")?;
+        .context(
+            "Could not reconcile master-key activation audit or authorize the signed manifest",
+        )?;
     wait_for_vhsm_unsealed(hsm_socket_path)
         .await
         .context("vHSM is not authorized for cryptographic operations")?;

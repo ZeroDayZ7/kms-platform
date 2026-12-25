@@ -789,6 +789,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 initialized: guard.initialized,
                 keyring_loaded: guard.master_key.is_some(),
                 active_key_version: guard.active_key_version,
+                pending_key_versions: guard.pending_master_keys.keys().copied().collect(),
             }
         }
 

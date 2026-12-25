@@ -59,7 +59,9 @@ pub async fn wait_for_vhsm_unsealed(socket_path: &str) -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
-    anyhow::bail!("vHSM did not become operational within 60 seconds; inspect `make dev-status`, then run `make unlock-dev` or start KMS authorization as indicated")
+    anyhow::bail!(
+        "vHSM did not become operational within 60 seconds; inspect `make dev-status`, then run `make unlock-dev` or start KMS authorization as indicated"
+    )
 }
 
 /// Waits until vHSM has reconstructed a complete manifest-listed keyring. The keyring can
@@ -89,7 +91,9 @@ pub async fn wait_for_vhsm_keyring_loaded(socket_path: &str) -> anyhow::Result<(
             tokio::time::sleep(Duration::from_secs(5)).await;
         }
     }
-    anyhow::bail!("vHSM keyring is still incomplete after 60 seconds; run `make dev-status` and restore the original signed manifest/shares")
+    anyhow::bail!(
+        "vHSM keyring is still incomplete after 60 seconds; run `make dev-status` and restore the original signed manifest/shares"
+    )
 }
 
 pub async fn verify_and_preload_existing_keys<R>(

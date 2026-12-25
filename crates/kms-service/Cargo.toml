@@ -15,7 +15,6 @@ governor = { workspace = true }
 pem = { workspace = true }
 pkcs8 = { workspace = true }
 rand = { workspace = true }
-reqwest = { workspace = true }
 rustls = { workspace = true }
 tower = { workspace = true }
 tower_governor = { workspace = true }
@@ -43,7 +42,6 @@ subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
-tonic = { workspace = true }
 prost = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

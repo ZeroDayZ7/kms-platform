@@ -18,7 +18,6 @@ pub enum Commands {
     /// Interaktywna ceremonia generowania klucza głównego bezpośrednio w pamięci vHSM
     Interactive {
         #[arg(
-            short,
             long,
             help = "Ścieżka do gniazda Unix vHSM",
             env = "CRYPTO__HSM_SOCKET_PATH",
@@ -54,7 +53,6 @@ pub enum Commands {
     /// Generate and verify the next master-key version as Pending (does not activate it)
     RotateMasterKey {
         #[arg(
-            short,
             long,
             env = "CRYPTO__HSM_SOCKET_PATH",
             default_value = "/run/vhsm/vhsm.sock"

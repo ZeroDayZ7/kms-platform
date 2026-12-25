@@ -1,9 +1,11 @@
 export LANG = pl_PL.UTF-8
 
-.PHONY: all fcc fmt check clippy test net-up net-down docker-down docker-up docker-rebuild profile clean rebuild init unlock ca-init ca-load bootstrap setup-all unlock-dev init-dev activate-master-key-dev bootstrap-keys-dev ca-init-dev ca-load-dev bootstrap-dev migrate migrate-dev tools audit-verify audit-logs db-reset check-targets check-creds dev-build dev dev-status dev-up dev-down dev-clean prod dev-recreate check-dev-config
+.PHONY: all fcc fmt check clippy test net-up net-down docker-down docker-up docker-rebuild profile clean rebuild init unlock ca-init ca-load bootstrap setup-all unlock-dev init-dev activate-master-key-dev bootstrap-keys-dev ca-init-dev ca-load-dev bootstrap-dev migrate migrate-dev tools audit-verify audit-logs db-reset check-targets check-creds dev-build dev-infra dev dev-status dev-up dev-down dev-clean prod dev-recreate check-dev-config
 
 DEV_COMPOSE = MSYS_NO_PATHCONV=1 docker compose -f docker-compose.yml -f docker-compose.dev.yml
 DEV_CLI = $(DEV_COMPOSE) --profile tools run --rm --no-deps kms-ceremony-cli cargo run -p kms-ceremony-cli --
+DEV_CLI_TTY = $(DEV_COMPOSE) --profile tools run --rm --no-deps -it kms-ceremony-cli cargo run -p kms-ceremony-cli --
+MIGRATE_ARGS ?= run
 
 all: fmt check clippy test
 
@@ -78,19 +80,25 @@ bootstrap:
 
 setup-all: unlock ca-init bootstrap
 
-init-dev: dev
+init-dev: dev-infra
 	@if [ -e out/shares/keyring.json ]; then echo "Signed keyring already exists; refusing to create another ceremony. Use make dev-status or make unlock-dev." >&2; exit 1; fi
-	@if [ -d out/shares ] && find out/shares -maxdepth 1 -type f -name 'master_key_v*_share_*.json' -print -quit | grep -q .; then echo "Share files exist without keyring.json; refusing to generate replacement shares. Restore the matching signed manifest." >&2; exit 1; fi
-	$(DEV_CLI) interactive --socket-path /run/vhsm/vhsm.sock --output-dir ./out
+	@if [ -d out/shares ] && find out/shares -mindepth 1 -print -quit | grep -q .; then echo "Files already exist in out/shares without a signed manifest; refusing to generate replacement key material. Restore the matching signed manifest." >&2; exit 1; fi
+	$(DEV_CLI_TTY) interactive --socket-path /run/vhsm/vhsm.sock --output-dir ./out
 
-unlock-dev: dev
-	@test -s out/shares/keyring.json || { echo "No signed keyring manifest. For a new environment run make init-dev once; otherwise restore the original manifest." >&2; exit 1; }
-	$(DEV_CLI) unseal --threshold 3 --shares-dir ./out/shares --socket-path /run/vhsm/vhsm.sock
+unlock-dev: dev-infra
+	@test -s out/shares/keyring.json || { \
+		if [ -d out/shares ] && find out/shares -mindepth 1 -print -quit | grep -q .; then \
+			echo "Files exist in out/shares but the signed manifest is missing; restore the matching original manifest before unseal." >&2; \
+		else \
+			echo "No signed keyring or shares exist; initialize a genuinely new environment with make init-dev." >&2; \
+		fi; exit 1; \
+	}
+	$(DEV_CLI_TTY) unseal --threshold 3 --shares-dir ./out/shares --socket-path /run/vhsm/vhsm.sock
 
 activate-master-key-dev: unlock-dev
-	$(DEV_CLI) activate-master-key --shares-dir ./out/shares --socket-path /run/vhsm/vhsm.sock
+	$(DEV_CLI_TTY) activate-master-key --shares-dir ./out/shares --socket-path /run/vhsm/vhsm.sock
 
-bootstrap-keys-dev: unlock-dev
+bootstrap-keys-dev: dev-infra
 	$(DEV_CLI) status --shares-dir ./out/shares --socket-path /run/vhsm/vhsm.sock --require-kms-startable
 	$(DEV_COMPOSE) run --rm --no-deps kms-service cargo run -p kms-service -- bootstrap-keys
 
@@ -106,10 +114,10 @@ bootstrap-dev: dev-up
 
 # --- MIGRACJE ---
 migrate:
-	MSYS_NO_PATHCONV=1 docker compose --profile tools run --rm kms-migrate
+	$(MAKE) migrate-dev
 
 migrate-dev: net-up check-dev-config
-	$(DEV_COMPOSE) --profile tools run --rm kms-migrate cargo run -p kms-migrate -- run
+	$(DEV_COMPOSE) --profile tools run --rm kms-migrate cargo run -p kms-migrate -- $(MIGRATE_ARGS)
 
 tools:
 	docker compose --profile tools build kms-ceremony-cli
@@ -150,16 +158,32 @@ check-dev-config:
 		if [ ! -r "$$secret" ]; then echo "Missing readable Docker secret file: $$secret" >&2; exit 1; fi; \
 	done
 
-dev: net-up vol-up check-dev-config
+dev-infra: net-up vol-up check-dev-config
 	$(DEV_COMPOSE) up -d --wait postgres vhsm-daemon
 	$(MAKE) migrate-dev
-	$(MAKE) dev-status
-	@echo "Infrastructure and migrations are ready. Follow the STATE instructions above; the KMS API is intentionally not started before vHSM/key bootstrap."
 
-dev-status: net-up vol-up check-dev-config
+dev: dev-infra
+	@status_output="$$( $(DEV_CLI) status --socket-path /run/vhsm/vhsm.sock --shares-dir ./out/shares 2>&1 )"; status_rc=$$?; \
+	printf '%s\n' "$$status_output"; \
+	if [ $$status_rc -ne 0 ]; then exit $$status_rc; fi; \
+	case "$$status_output" in \
+		*"STATE: READY"*) \
+			$(DEV_CLI) status --socket-path /run/vhsm/vhsm.sock --shares-dir ./out/shares --require-kms-startable && \
+			$(DEV_COMPOSE) up -d --wait kms-service && \
+			echo "Development environment is ready; kms-service passed its health check." ;; \
+		*"STATE: AWAITING_AUTHORIZATION"*) \
+			echo "vHSM is restored but KMS authorization/ACL key bootstrap is pending. Run make bootstrap-keys-dev, then make dev." ;; \
+		*"STATE: VHSM_UNAVAILABLE"*) \
+			echo "vHSM socket is unavailable; inspect docker compose logs vhsm-daemon." >&2; exit 1 ;; \
+		*"STATE: NOT_INITIALIZED"*|*"STATE: SIGNED_MANIFEST_MISSING"*|*"STATE: INCOMPLETE_KEYRING"*|*"STATE: ACTIVATION_REQUIRED"*|*"STATE: WAITING_FOR_UNSEAL"*) \
+			echo "KMS API was not started. Follow the state-specific instructions above; no key material was generated." ;; \
+		*) echo "Unexpected vHSM lifecycle status; refusing to start kms-service." >&2; exit 1 ;; \
+	esac
+
+dev-status: check-dev-config
 	$(DEV_CLI) status --socket-path /run/vhsm/vhsm.sock --shares-dir ./out/shares
 
-dev-up: dev
+dev-up: dev-infra
 	$(DEV_CLI) status --socket-path /run/vhsm/vhsm.sock --shares-dir ./out/shares --require-kms-startable
 	$(DEV_COMPOSE) up -d --wait kms-service
 	@echo "kms-service is operational. Check http://localhost:8081/health."

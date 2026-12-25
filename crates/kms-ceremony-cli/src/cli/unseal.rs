@@ -28,9 +28,12 @@ pub async fn handle_unseal_hsm(
             initialized,
             keyring_loaded: true,
             active_key_version,
+            ..
         } => {
             if manifest.active_version != Some(active_key_version) {
-                bail!("Loaded vHSM active version does not match the signed manifest; refusing to replace the loaded keyring");
+                bail!(
+                    "Loaded vHSM active version does not match the signed manifest; refusing to replace the loaded keyring"
+                );
             }
             if initialized {
                 match send_hsm_request(
@@ -43,16 +46,22 @@ pub async fn handle_unseal_hsm(
                 .await?
                 {
                     HsmResponse::KeyringManifestVerified => {
-                        println!("Signed keyring manifest is already loaded, authorized, and verified; no unseal action was needed.");
+                        println!(
+                            "Signed keyring manifest is already loaded, authorized, and verified; no unseal action was needed."
+                        );
                         return Ok(());
                     }
                     HsmResponse::Error { .. } => {
-                        bail!("Loaded vHSM keyring does not match the signed manifest; refusing to continue")
+                        bail!(
+                            "Loaded vHSM keyring does not match the signed manifest; refusing to continue"
+                        )
                     }
                     _ => bail!("Unexpected vHSM response while checking the loaded manifest"),
                 }
             }
-            println!("Keyring is loaded but awaiting KMS authorization; do not generate or replace shares.");
+            println!(
+                "Keyring is loaded but awaiting KMS authorization; do not generate or replace shares."
+            );
             return Ok(());
         }
         HsmResponse::StatusInfo { .. } => {}
