@@ -1,41 +1,158 @@
-#!/usr/bin/env bash
-set -e
+```sh
+#!/bin/sh
+set -eu
 
 MIGRATOR_USER="${POSTGRES_MIGRATOR_USER:-kms_migrator_user}"
-MIGRATOR_PASSWORD=$(cat /run/secrets/kms_migrator_db_pass)
+MIGRATOR_PASSWORD="$(cat /run/secrets/kms_migrator_db_pass)"
 
 APP_USER="${POSTGRES_APP_USER:-kms_app_user}"
-APP_PASSWORD=$(cat /run/secrets/kms_app_db_pass)
+APP_PASSWORD="$(cat /run/secrets/kms_app_db_pass)"
 
 TARGET_DB="${POSTGRES_DB:-kms_db}"
 
-psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$TARGET_DB" <<-EOSQL
-    -- 1. Tworzenie użytkowników jeśli nie istnieją
-    DO \$\$
-    BEGIN
-        IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '$MIGRATOR_USER') THEN
-            CREATE USER $MIGRATOR_USER WITH PASSWORD '$MIGRATOR_PASSWORD';
-        END IF;
+# Podstawowa walidacja konfiguracji.
+: "${POSTGRES_USER:?POSTGRES_USER is required}"
 
-        IF NOT EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = '$APP_USER') THEN
-            CREATE USER $APP_USER WITH PASSWORD '$APP_PASSWORD';
-        END IF;
-    END
-    \$\$;
+[ -n "$MIGRATOR_PASSWORD" ] || {
+    echo "ERROR: Migrator password is empty" >&2
+    exit 1
+}
 
-    -- 2. Uprawnienia dla MIGRATORA (właściciel schematu, tworzy DDL)
-    GRANT ALL PRIVILEGES ON DATABASE $TARGET_DB TO $MIGRATOR_USER;
-    ALTER SCHEMA public OWNER TO $MIGRATOR_USER;
-    GRANT ALL ON SCHEMA public TO $MIGRATOR_USER;
+[ -n "$APP_PASSWORD" ] || {
+    echo "ERROR: App password is empty" >&2
+    exit 1
+}
 
-    -- 3. Uprawnienia dla APLIKACJI (tylko połączenie i operacje DML)
-    GRANT CONNECT ON DATABASE $TARGET_DB TO $APP_USER;
-    GRANT USAGE ON SCHEMA public TO $APP_USER;
+[ "$MIGRATOR_USER" != "$APP_USER" ] || {
+    echo "ERROR: Migrator and app users must be different" >&2
+    exit 1
+}
 
-    -- 4. Automatyczne nadawanie praw DML na nowe tabele tworzone przez migratora
-    ALTER DEFAULT PRIVILEGES FOR ROLE $MIGRATOR_USER IN SCHEMA public
-        GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO $APP_USER;
+[ "$MIGRATOR_USER" != "$POSTGRES_USER" ] || {
+    echo "ERROR: Migrator user cannot be the root user" >&2
+    exit 1
+}
 
-    ALTER DEFAULT PRIVILEGES FOR ROLE $MIGRATOR_USER IN SCHEMA public
-        GRANT USAGE, SELECT ON SEQUENCES TO $APP_USER;
+[ "$APP_USER" != "$POSTGRES_USER" ] || {
+    echo "ERROR: App user cannot be the root user" >&2
+    exit 1
+}
+
+export MIGRATOR_USER MIGRATOR_PASSWORD APP_USER APP_PASSWORD
+
+psql -v ON_ERROR_STOP=1 \
+    --username "$POSTGRES_USER" \
+    --dbname "$TARGET_DB" <<'EOSQL'
+
+-- Pobranie wartości ze środowiska do zmiennych klienta psql.
+\getenv migrator_user MIGRATOR_USER
+\getenv migrator_password MIGRATOR_PASSWORD
+\getenv app_user APP_USER
+\getenv app_password APP_PASSWORD
+
+-- Tworzenie migratora.
+SELECT format(
+    'CREATE ROLE %I LOGIN
+     NOSUPERUSER NOCREATEDB NOCREATEROLE
+     NOREPLICATION NOBYPASSRLS PASSWORD %L',
+    :'migrator_user',
+    :'migrator_password'
+)
+WHERE NOT EXISTS (
+    SELECT FROM pg_catalog.pg_roles
+    WHERE rolname = :'migrator_user'
+)
+\gexec
+
+-- Tworzenie użytkownika aplikacji.
+SELECT format(
+    'CREATE ROLE %I LOGIN
+     NOSUPERUSER NOCREATEDB NOCREATEROLE
+     NOREPLICATION NOBYPASSRLS PASSWORD %L',
+    :'app_user',
+    :'app_password'
+)
+WHERE NOT EXISTS (
+    SELECT FROM pg_catalog.pg_roles
+    WHERE rolname = :'app_user'
+)
+\gexec
+
+-- Aktualizacja haseł również przy ponownym uruchomieniu skryptu.
+SELECT format(
+    'ALTER ROLE %I LOGIN PASSWORD %L',
+    :'migrator_user',
+    :'migrator_password'
+)
+\gexec
+
+SELECT format(
+    'ALTER ROLE %I LOGIN PASSWORD %L',
+    :'app_user',
+    :'app_password'
+)
+\gexec
+
+-- Uprawnienia migratora.
+SELECT format(
+    'GRANT ALL PRIVILEGES ON DATABASE %I TO %I',
+    current_database(),
+    :'migrator_user'
+)
+\gexec
+
+SELECT format(
+    'ALTER SCHEMA public OWNER TO %I',
+    :'migrator_user'
+)
+\gexec
+
+-- Uprawnienia aplikacji.
+SELECT format(
+    'GRANT CONNECT ON DATABASE %I TO %I',
+    current_database(),
+    :'app_user'
+)
+\gexec
+
+SELECT format(
+    'GRANT USAGE ON SCHEMA public TO %I',
+    :'app_user'
+)
+\gexec
+
+-- Dostęp do istniejących tabel i sekwencji.
+SELECT format(
+    'GRANT SELECT, INSERT, UPDATE, DELETE
+     ON ALL TABLES IN SCHEMA public TO %I',
+    :'app_user'
+)
+\gexec
+
+SELECT format(
+    'GRANT USAGE, SELECT
+     ON ALL SEQUENCES IN SCHEMA public TO %I',
+    :'app_user'
+)
+\gexec
+
+-- Domyślne uprawnienia dla nowych tabel.
+SELECT format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public
+     GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO %I',
+    :'migrator_user',
+    :'app_user'
+)
+\gexec
+
+-- Domyślne uprawnienia dla nowych sekwencji.
+SELECT format(
+    'ALTER DEFAULT PRIVILEGES FOR ROLE %I IN SCHEMA public
+     GRANT USAGE, SELECT ON SEQUENCES TO %I',
+    :'migrator_user',
+    :'app_user'
+)
+\gexec
+
 EOSQL
+```

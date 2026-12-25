@@ -125,11 +125,18 @@ check-creds:
 dev-build: net-up
 	docker compose -f docker-compose.yml -f docker-compose.dev.yml up --build
 
-dev: net-up
+vol-up:
+	@docker volume inspect kms_sockets >/dev/null 2>&1 || docker volume create kms_sockets
+	@docker volume inspect spire_sockets >/dev/null 2>&1 || docker volume create spire_sockets
+
+dev: net-up vol-up
 	docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d
 
 dev-down:
 	docker compose -f docker-compose.yml -f docker-compose.dev.yml down --remove-orphans
+
+dev-clean:
+	docker compose -f docker-compose.yml -f docker-compose.dev.yml down -v --remove-orphans
 
 prod: net-up
 	docker compose up --build

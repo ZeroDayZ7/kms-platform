@@ -7,7 +7,7 @@
     "**/.cargo": true,
 
     "**/.git": true,
-    "**/.gitattributes": true,
+    // "**/.gitattributes": true,
     // "**/.gitignore": true,
     "**/.github": true,
     // "**/.dockerignore": true,
@@ -21,7 +21,7 @@
     "**/out": true,
     "**/third_party": true,
     // "**/docs": true,
-    "**/scripts": true,
+    // "**/scripts": true,
     "**/secrets": true,
     "**/ceremony": true
   },
