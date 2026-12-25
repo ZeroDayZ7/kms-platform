@@ -33,6 +33,13 @@ fn share_envelope_metadata(record: &ShareFileRecord) -> EnvelopeMetadata {
     )
 }
 
+fn next_manifest_generation(current: Option<u64>) -> Result<u64> {
+    current
+        .unwrap_or(0)
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Keyring manifest generation counter is exhausted"))
+}
+
 #[derive(Default)]
 struct SecretShareStrings(Vec<(u8, String)>);
 
@@ -86,6 +93,12 @@ async fn handle_master_key_ceremony(
             "The existing signed keyring manifest does not match the requested initial/rotation ceremony."
         );
     }
+    // Preflight generation before creating any pending key in vHSM or writing share files.
+    let manifest_generation = next_manifest_generation(
+        previous_manifest
+            .as_ref()
+            .map(|manifest| manifest.generation),
+    )?;
 
     let request = if rotate {
         HsmRequest::GenerateMasterKeyVersion {
@@ -121,6 +134,7 @@ async fn handle_master_key_ceremony(
             total_shares: shares_count,
             shares,
             previous_manifest,
+            manifest_generation,
         },
     )
     .await;
@@ -176,6 +190,7 @@ struct PendingCeremony {
     total_shares: u8,
     shares: MasterKeyShares,
     previous_manifest: Option<KeyringManifest>,
+    manifest_generation: u64,
 }
 
 async fn persist_verify_and_commit_pending(
@@ -190,6 +205,7 @@ async fn persist_verify_and_commit_pending(
         total_shares,
         shares,
         previous_manifest,
+        manifest_generation,
     } = ceremony;
     if shares.version != version
         || shares.threshold != threshold
@@ -283,7 +299,7 @@ async fn persist_verify_and_commit_pending(
 
     let mut manifest = match previous_manifest {
         Some(mut existing) => {
-            existing.generation += 1;
+            existing.generation = manifest_generation;
             existing.versions.push(version_metadata(
                 version,
                 ceremony_id,
@@ -296,7 +312,7 @@ async fn persist_verify_and_commit_pending(
         None => KeyringManifest {
             format_version: 1,
             keyring_id: uuid::Uuid::now_v7(),
-            generation: 1,
+            generation: manifest_generation,
             active_version: None,
             versions: vec![version_metadata(
                 version,
@@ -431,6 +447,8 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
             pending_versions.len()
         );
     }
+    // Check the next generation before any share recovery or vHSM request in the activation path.
+    let activation_generation = next_manifest_generation(Some(manifest.generation))?;
     let target = pending_versions[0];
     if !Confirm::new()
         .with_prompt(format!("Explicitly activate master-key version {target}?"))
@@ -497,7 +515,7 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
         }
     }
     manifest.active_version = Some(target);
-    manifest.generation += 1;
+    manifest.generation = activation_generation;
     manifest.integrity = None;
     let manifest = authenticate_manifest(&socket_path, manifest, target).await?;
 
@@ -593,7 +611,7 @@ async fn record_activation_audit(
     version: u32,
     ceremony_id: uuid::Uuid,
 ) -> Result<()> {
-    let config = crate::cli::hmac::resolve_cli_config(None)?;
+    let config = crate::cli::hmac::resolve_cli_config(None, None, None)?;
     let body = serde_json::to_vec(&ActivationAuditRequest {
         operation: "MasterKeyActivated",
         ceremony_id,
@@ -765,4 +783,42 @@ pub(crate) async fn recover_all_manifest_shares(
         });
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod generation_tests {
+    use super::*;
+
+    fn manifest(generation: u64) -> KeyringManifest {
+        KeyringManifest {
+            format_version: 1,
+            keyring_id: uuid::Uuid::now_v7(),
+            generation,
+            active_version: None,
+            versions: Vec::new(),
+            integrity: None,
+        }
+    }
+
+    #[test]
+    fn manifest_generation_increments_safely() {
+        assert_eq!(next_manifest_generation(None).unwrap(), 1);
+        assert_eq!(next_manifest_generation(Some(41)).unwrap(), 42);
+    }
+
+    #[test]
+    fn exhausted_manifest_generation_is_an_error_without_mutating_manifest() {
+        let unchanged_manifest = manifest(u64::MAX);
+        let original = unchanged_manifest.clone();
+        let error = next_manifest_generation(Some(unchanged_manifest.generation)).unwrap_err();
+
+        assert!(
+            error
+                .to_string()
+                .contains("generation counter is exhausted")
+        );
+        assert_eq!(unchanged_manifest.generation, original.generation);
+        assert_eq!(unchanged_manifest.keyring_id, original.keyring_id);
+        assert_eq!(unchanged_manifest.versions, original.versions);
+    }
 }

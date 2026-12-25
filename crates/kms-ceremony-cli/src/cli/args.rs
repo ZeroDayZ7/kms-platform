@@ -216,7 +216,7 @@ pub enum Commands {
         #[arg(
             short,
             long,
-            help = "Base URL of kms-service (e.g. http://localhost:8081)",
+            help = "Base URL of kms-service (e.g. http://127.0.0.1:8080)",
             env = "KMS_SERVICE_URL"
         )]
         service_url: Option<String>,

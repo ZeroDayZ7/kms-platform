@@ -20,17 +20,11 @@ pub async fn handle_ca_load(
             "encrypted_private_key_b64": BASE64_ENGINE.encode(&encrypted),
         });
 
-        let cfg = crate::cli::hmac::CliConfig {
-            service_id: service_id
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_ID").ok())
-                .unwrap_or_else(|| "kms-cli".to_string()),
-            secret: secret
-                .or_else(|| std::env::var("KMS_CLI__SECRET").ok())
-                .expect("KMS_CLI__SECRET required for authenticated calls"),
-            service_url: service_url
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_URL").ok())
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
-        };
+        let cfg = crate::cli::hmac::resolve_cli_config(
+            service_url.clone(),
+            service_id.clone(),
+            secret.clone(),
+        )?;
 
         let client = reqwest::Client::new();
         let path = "/api/v1/ca/load";
@@ -53,17 +47,7 @@ pub async fn handle_ca_load(
         }
     } else {
         // No blob provided: ask KMS service to fetch blob from DB and load it into vHSM.
-        let cfg = crate::cli::hmac::CliConfig {
-            service_id: service_id
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_ID").ok())
-                .unwrap_or_else(|| "kms-cli".to_string()),
-            secret: secret
-                .or_else(|| std::env::var("KMS_CLI__SECRET").ok())
-                .expect("KMS_CLI__SECRET required for authenticated calls"),
-            service_url: service_url
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_URL").ok())
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
-        };
+        let cfg = crate::cli::hmac::resolve_cli_config(service_url, service_id, secret)?;
 
         let client = reqwest::Client::new();
         let path = "/api/v1/ca/load";

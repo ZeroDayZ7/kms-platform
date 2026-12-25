@@ -136,7 +136,7 @@ pub async fn handle_import_bootstrap(file: PathBuf, service_url: Option<String>)
     }
 
     // Prepare POST to KMS
-    let cfg = resolve_cli_config(service_url)?;
+    let cfg = resolve_cli_config(service_url, None, None)?;
     let client = Client::new();
     let path = "/api/v1/admin/bootstrap/import";
 
