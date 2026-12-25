@@ -7,7 +7,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 
 use crate::{
     domain::crypto::{
-        EncryptedEnvelope, GeneratedDataKey, KeyAlgorithm,
+        EncryptedEnvelope, GeneratedDataKey, GeneratedRootCa, KeyAlgorithm,
         KmsCryptoService as KmsCryptoServiceTrait, RawKeyPair, SecretBytes,
     },
     errors::{AppError, AppResult},
@@ -126,6 +126,24 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
             wrapped,
             master_key_version: version,
         })
+    }
+
+    async fn generate_root_ca(&self, ca_tag: &str, algorithm: &str) -> AppResult<GeneratedRootCa> {
+        let (encrypted_private_key, public_key, master_key_version, algorithm, certificate_pem) =
+            self.client.generate_root_ca(ca_tag, algorithm).await?;
+        Ok(GeneratedRootCa {
+            encrypted_private_key: encrypted_private_key.to_vec(),
+            public_key: public_key.to_vec(),
+            master_key_version,
+            algorithm,
+            certificate_pem,
+        })
+    }
+
+    async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()> {
+        self.client
+            .load_root_ca(ca_tag, encrypted_private_key)
+            .await
     }
 
     async fn encrypt(

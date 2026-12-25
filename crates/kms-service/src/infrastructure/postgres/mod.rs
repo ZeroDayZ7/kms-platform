@@ -1,8 +1,10 @@
 pub mod audit;
 pub mod keys;
+pub mod root_ca;
 
 pub use audit::PgAuditRepository;
 pub use keys::PgKeyRepository;
+pub use root_ca::PgRootCaRepository;
 
 use crate::errors::{AppError, AppResult};
 use kms_db::{PgPool, connect};

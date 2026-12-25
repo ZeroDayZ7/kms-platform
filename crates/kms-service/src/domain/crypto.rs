@@ -59,6 +59,15 @@ pub struct GeneratedDataKey {
     pub master_key_version: i32,
 }
 
+#[derive(Debug, Clone)]
+pub struct GeneratedRootCa {
+    pub encrypted_private_key: Vec<u8>,
+    pub public_key: Vec<u8>,
+    pub master_key_version: u32,
+    pub algorithm: String,
+    pub certificate_pem: Option<String>,
+}
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub enum KeyPurpose {
     Signing,
@@ -194,6 +203,8 @@ pub trait KmsCryptoService: Send + Sync {
         algorithm: KeyAlgorithm,
         context: CiphertextContext,
     ) -> AppResult<GeneratedDataKey>;
+    async fn generate_root_ca(&self, ca_tag: &str, algorithm: &str) -> AppResult<GeneratedRootCa>;
+    async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()>;
     async fn encrypt(
         &self,
         plaintext: &[u8],

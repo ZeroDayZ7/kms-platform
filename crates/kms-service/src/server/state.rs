@@ -1,8 +1,8 @@
 // crates/kms-service/src/server/state.rs
 use crate::application::use_cases::{
     DecryptDataUseCase, EncryptDataUseCase, GenerateDataKeyUseCase, GenerateKeyPairUseCase,
-    GetPrivateKeyUseCase, GetPublicKeyUseCase, GetSymmetricKeyUseCase, RotateKeyUseCase,
-    SignDataUseCase,
+    GetPrivateKeyUseCase, GetPublicKeyUseCase, GetSymmetricKeyUseCase, InitRootCaUseCase,
+    LoadRootCaUseCase, RotateKeyUseCase, SignDataUseCase,
 };
 use crate::config::Settings;
 use crate::config::iam_json::IamCredentialPolicy;
@@ -15,7 +15,9 @@ use crate::errors::AppResult;
 use crate::infrastructure::crypto::kms_service::VhsmCryptoService;
 use crate::infrastructure::crypto::vhsm_client::VhsmClient;
 use crate::infrastructure::identity::SpiffeX509IdentityProvider;
-use crate::infrastructure::postgres::{PgAuditRepository, PgKeyRepository, init_postgres};
+use crate::infrastructure::postgres::{
+    PgAuditRepository, PgKeyRepository, PgRootCaRepository, init_postgres,
+};
 use crate::infrastructure::providers::ProviderFactory;
 use crate::infrastructure::redis::client::RedisManager;
 use crate::infrastructure::redis::rate_limiter::RedisRateLimiter;
@@ -37,6 +39,10 @@ pub type ConcreteGetSymmetricKeyUseCase =
     GetSymmetricKeyUseCase<PgKeyRepository, PgAuditRepository>;
 pub type ConcreteRotateKeyUseCase = RotateKeyUseCase<PgKeyRepository, PgAuditRepository>;
 pub type ConcreteSignDataUseCase = SignDataUseCase<PgKeyRepository, PgAuditRepository>;
+pub type ConcreteInitRootCaUseCase =
+    InitRootCaUseCase<PgRootCaRepository, PgAuditRepository, VhsmCryptoService>;
+pub type ConcreteLoadRootCaUseCase =
+    LoadRootCaUseCase<PgRootCaRepository, PgAuditRepository, VhsmCryptoService>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyCacheKey {
@@ -216,6 +222,8 @@ pub struct UseCases {
     pub get_symmetric_key: Arc<ConcreteGetSymmetricKeyUseCase>,
     pub rotate_key: Arc<ConcreteRotateKeyUseCase>,
     pub sign_data: Arc<ConcreteSignDataUseCase>,
+    pub init_root_ca: Arc<ConcreteInitRootCaUseCase>,
+    pub load_root_ca: Arc<ConcreteLoadRootCaUseCase>,
 }
 
 #[derive(Clone)]
@@ -270,6 +278,7 @@ impl AppState {
             redis_manager.clone(),
         ));
         let audit_repo = Arc::new(PgAuditRepository::new(pg_pool.clone()));
+        let root_ca_repo = Arc::new(PgRootCaRepository::new(pg_pool.clone()));
         let audit_service = Arc::new(AuditService::new(audit_repo.clone()));
         let key_cache = Arc::new(KeyCache::new());
         if let Some(redis) = redis_manager.as_ref() {
@@ -420,6 +429,19 @@ impl AppState {
             compiled_acl.clone(),
         ));
 
+        let init_root_ca_use_case = Arc::new(InitRootCaUseCase::new(
+            root_ca_repo.clone(),
+            audit_service.clone(),
+            crypto_service.clone(),
+            compiled_acl.clone(),
+        ));
+        let load_root_ca_use_case = Arc::new(LoadRootCaUseCase::new(
+            root_ca_repo,
+            audit_service.clone(),
+            crypto_service.clone(),
+            compiled_acl,
+        ));
+
         Ok(Self {
             settings,
             use_cases: Arc::new(UseCases {
@@ -432,6 +454,8 @@ impl AppState {
                 get_symmetric_key: get_symmetric_key_use_case,
                 rotate_key: rotate_key_use_case,
                 sign_data: sign_data_use_case,
+                init_root_ca: init_root_ca_use_case,
+                load_root_ca: load_root_ca_use_case,
             }),
             rate_limiter,
             nonce_store,

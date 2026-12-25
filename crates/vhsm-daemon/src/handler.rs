@@ -2517,6 +2517,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_ca_envelope_load_requires_the_exact_initialization_tag() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        {
+            let mut guard = state.write().await;
+            guard.initialized = true;
+            guard.active_key_version = 42;
+            guard.master_key = Some(Zeroizing::new(vec![7u8; 32]));
+        }
+
+        for ca_tag in ["root", "tenant-ca"] {
+            let generated = handle_request(
+                HsmRequest::InitRootCa {
+                    ca_tag: ca_tag.into(),
+                    common_name: "kms-root-ca".into(),
+                    validity_days: 365,
+                    algorithm: "ECDSA_P256".into(),
+                },
+                state.clone(),
+            )
+            .await;
+            let encrypted_private_key = match generated {
+                HsmResponse::RootCaKeyGenerated {
+                    encrypted_private_key,
+                    ..
+                } => encrypted_private_key,
+                other => panic!("unexpected Root CA generation response: {other:?}"),
+            };
+
+            assert!(matches!(
+                handle_request(
+                    HsmRequest::LoadRootCa {
+                        ca_tag: ca_tag.into(),
+                        encrypted_private_key: encrypted_private_key.clone(),
+                    },
+                    state.clone(),
+                )
+                .await,
+                HsmResponse::MasterKeyInitialized
+            ));
+            assert!(matches!(
+                handle_request(
+                    HsmRequest::LoadRootCa {
+                        ca_tag: format!("{ca_tag}-wrong"),
+                        encrypted_private_key,
+                    },
+                    state.clone(),
+                )
+                .await,
+                HsmResponse::Error { code: 422, .. }
+            ));
+            assert!(state.read().await.active_ca_keys.contains_key(ca_tag));
+        }
+    }
+
+    #[tokio::test]
     async fn encrypt_rejects_mismatched_key_version() {
         let state = Arc::new(RwLock::new(VhsmState::new()));
         {

@@ -256,6 +256,7 @@ pub async fn generate_random_bytes_via_hsm(
 
 pub async fn generate_root_ca_via_hsm(
     socket_path: &str,
+    ca_tag: &str,
     algorithm: &str,
     timeout: Option<Duration>,
 ) -> HsmResult<(
@@ -265,12 +266,7 @@ pub async fn generate_root_ca_via_hsm(
     String,
     Option<String>,
 )> {
-    let req = HsmRequest::InitRootCa {
-        ca_tag: "root".to_string(),
-        common_name: "kms-root-ca".to_string(),
-        validity_days: 365 * 20,
-        algorithm: algorithm.to_string(),
-    };
+    let req = init_root_ca_request(ca_tag, algorithm);
 
     match send_hsm_request(socket_path, &req, timeout).await? {
         HsmResponse::RootCaKeyGenerated {
@@ -290,6 +286,15 @@ pub async fn generate_root_ca_via_hsm(
             "vHSM InitRootCa failed ({code}): {message}"
         ))),
         _ => Err(HsmClientError::InvalidResponse),
+    }
+}
+
+fn init_root_ca_request(ca_tag: &str, algorithm: &str) -> HsmRequest {
+    HsmRequest::InitRootCa {
+        ca_tag: ca_tag.to_string(),
+        common_name: "kms-root-ca".to_string(),
+        validity_days: 365 * 20,
+        algorithm: algorithm.to_string(),
     }
 }
 
@@ -345,5 +350,13 @@ mod tests {
     fn validate_key_version_rejects_mismatch() {
         let res = validate_key_version(Some(3), 4);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn init_root_ca_request_preserves_the_requested_ca_tag() {
+        assert!(matches!(
+            init_root_ca_request("tenant-ca", "ECDSA_P256"),
+            HsmRequest::InitRootCa { ca_tag, .. } if ca_tag == "tenant-ca"
+        ));
     }
 }

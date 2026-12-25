@@ -1,11 +1,7 @@
 use axum::{Json, extract::State};
 use serde::Deserialize;
 
-use crate::application::use_cases::init_root_ca::{
-    InitRootCaInput, execute as init_root_ca_execute,
-};
-use crate::config::acl::{ControlAction, authorize_control_action};
-use crate::domain::audit::models::{AuditAction, RequestContext};
+use crate::application::use_cases::{InitRootCaInput, LoadRootCaInput};
 use crate::errors::AppError;
 use crate::server::extractors::authenticated_service::AuthenticatedService;
 use crate::server::state::AppState;
@@ -23,114 +19,48 @@ pub struct SignIntermediateRequest {
     pub validity_days: u32,
 }
 
+fn map_ca_error(error: AppError) -> (axum::http::StatusCode, String) {
+    use axum::http::StatusCode;
+    match error {
+        AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized".into()),
+        AppError::Forbidden => (StatusCode::FORBIDDEN, "forbidden".into()),
+        AppError::NotFound(_) => (StatusCode::NOT_FOUND, "root CA not found".into()),
+        AppError::Conflict(_) => (StatusCode::CONFLICT, "root CA already exists".into()),
+        AppError::ValidationError(_) | AppError::SerializationError(_) => {
+            (StatusCode::BAD_REQUEST, "invalid CA request".into())
+        }
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "operation failed".into()),
+    }
+}
+
 pub async fn post_ca_load(
     State(state): State<AppState>,
     AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<LoadCaRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let context = RequestContext {
-        operation_id: uuid::Uuid::now_v7().to_string(),
-        nonce: None,
-        actor_id: caller.clone(),
-        ip: None,
-        user_agent: None,
-    };
-    if !authorize_control_action(
-        &state.settings.acl.compile(),
-        &caller,
-        &ControlAction::CaLoad,
-    ) {
-        if state
-            .audit_service
-            .record_access_denied(&context, AuditAction::CaLoad, "Administrative ACL denied")
-            .await
-            .is_err()
-        {
-            return Err((
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            ));
-        }
-        return Err((axum::http::StatusCode::FORBIDDEN, "forbidden".into()));
-    }
-    let socket = &state.settings.crypto.hsm_socket_path;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-    // Determine encrypted blob: prefer provided payload, otherwise fetch from DB
-    let encrypted: Vec<u8> = if let Some(ref b64) = payload.encrypted_private_key_b64 {
-        BASE64_ENGINE.decode(b64).map_err(|e| {
-            (
-                axum::http::StatusCode::BAD_REQUEST,
-                format!("invalid base64: {}", e),
-            )
-        })?
-    } else {
-        // Fetch from DB
-        match kms_db::repositories::RootCaQueries::fetch_active_by_tag(&state.db, &payload.ca_tag)
-            .await
-            .map_err(|e| {
+    let encrypted_private_key = payload
+        .encrypted_private_key_b64
+        .map(|value| {
+            BASE64_ENGINE.decode(value).map_err(|error| {
                 (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("db error: {}", e),
+                    axum::http::StatusCode::BAD_REQUEST,
+                    format!("invalid base64: {error}"),
                 )
-            })? {
-            Some(row) => row.encrypted_private_key,
-            None => {
-                return Err((
-                    axum::http::StatusCode::NOT_FOUND,
-                    format!("root CA not found for tag '{}'", payload.ca_tag),
-                ));
-            }
-        }
-    };
-
+            })
+        })
+        .transpose()?;
     state
-        .audit_service
-        .record_started(
-            &context,
-            AuditAction::CaLoad,
-            Some(serde_json::json!({"ca_tag": payload.ca_tag})),
-        )
+        .use_cases
+        .load_root_ca
+        .execute(LoadRootCaInput {
+            caller_service: caller,
+            ca_tag: payload.ca_tag,
+            encrypted_private_key,
+        })
         .await
-        .map_err(|_| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            )
-        })?;
-
-    if let Err(error) =
-        crate::hsm::client::load_root_ca(socket, &payload.ca_tag, &encrypted, None).await
-    {
-        let _ = state
-            .audit_service
-            .record_failure(
-                &context,
-                AuditAction::CaLoad,
-                "vHSM rejected CA load".into(),
-            )
-            .await;
-        tracing::error!(?error, ca_tag = %payload.ca_tag, "vHSM CA load failed");
-        return Err((
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "operation failed".into(),
-        ));
-    }
-
-    state
-        .audit_service
-        .record_success(
-            &context,
-            AuditAction::CaLoad,
-            Some(serde_json::json!({"ca_tag": payload.ca_tag})),
-        )
-        .await
-        .map_err(|_| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            )
-        })?;
+        .map_err(map_ca_error)?;
 
     Ok(Json(serde_json::json!({"status": "loaded"})))
 }
@@ -148,165 +78,24 @@ pub async fn post_ca_init(
     AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<CaInitRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    let operation_id = uuid::Uuid::now_v7();
-    let context = RequestContext {
-        operation_id: operation_id.to_string(),
-        nonce: None,
-        actor_id: caller.clone(),
-        ip: None,
-        user_agent: None,
-    };
-    if !authorize_control_action(
-        &state.settings.acl.compile(),
-        &caller,
-        &ControlAction::CaInitialize,
-    ) {
-        if state
-            .audit_service
-            .record_access_denied(
-                &context,
-                AuditAction::CaInitialize,
-                "Administrative ACL denied",
-            )
-            .await
-            .is_err()
-        {
-            return Err((
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            ));
-        }
-        return Err((axum::http::StatusCode::FORBIDDEN, "forbidden".into()));
-    }
-
-    let algorithm = payload
-        .algorithm
-        .clone()
-        .unwrap_or_else(|| "ECDSA_P256".to_string());
-    if algorithm != "ECDSA_P256" {
-        return Err((
-            axum::http::StatusCode::BAD_REQUEST,
-            "unsupported CA algorithm".into(),
-        ));
-    }
-    match kms_db::repositories::RootCaQueries::exists_by_tag(&state.db, &payload.ca_tag).await {
-        Ok(true) => {
-            return Err((
-                axum::http::StatusCode::CONFLICT,
-                "root CA already exists".into(),
-            ));
-        }
-        Ok(false) => {}
-        Err(error) => {
-            tracing::error!(?error, "CA existence check failed");
-            return Err((
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            ));
-        }
-    }
-
-    state
-        .audit_service
-        .record_started(
-            &context,
-            AuditAction::CaInitialize,
-            Some(serde_json::json!({"ca_tag": payload.ca_tag, "algorithm": algorithm})),
-        )
+    let output = state
+        .use_cases
+        .init_root_ca
+        .execute(InitRootCaInput {
+            caller_service: caller,
+            operation_id: uuid::Uuid::now_v7(),
+            ca_tag: payload.ca_tag,
+            algorithm: payload.algorithm,
+            expires_at: payload.expires_at,
+            metadata: payload.metadata,
+        })
         .await
-        .map_err(|_| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            )
-        })?;
+        .map_err(map_ca_error)?;
 
-    let (encrypted_private_key, public_key, _master_key_version, generated_algorithm, certificate) =
-        match kms_core::hsm::client::generate_root_ca_via_hsm(
-            &state.settings.crypto.hsm_socket_path,
-            &algorithm,
-            None,
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(error) => {
-                tracing::error!(?error, ca_tag = %payload.ca_tag, "vHSM CA generation failed");
-                let _ = state
-                    .audit_service
-                    .record_failure(
-                        &context,
-                        AuditAction::CaInitialize,
-                        "vHSM CA generation failed".into(),
-                    )
-                    .await;
-                return Err((
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "operation failed".into(),
-                ));
-            }
-        };
-    let certificate_pem = match certificate {
-        Some(certificate) => certificate,
-        None => {
-            let _ = state
-                .audit_service
-                .record_failure(
-                    &context,
-                    AuditAction::CaInitialize,
-                    "vHSM did not return a CA certificate".into(),
-                )
-                .await;
-            return Err((
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "operation failed".into(),
-            ));
-        }
-    };
-    let serial = uuid::Uuid::now_v7().to_string();
-    let status = "ACTIVE".to_string();
-    let expires_at = payload
-        .expires_at
-        .or_else(|| Some(chrono::Utc::now() + chrono::Duration::days(365 * 20)));
-
-    let input = InitRootCaInput {
-        caller_service: caller,
-        operation_id,
-        ca_tag: payload.ca_tag.clone(),
-        algorithm: generated_algorithm,
-        public_key: public_key.to_vec(),
-        encrypted_private_key: encrypted_private_key.to_vec(),
-        certificate_pem,
-        serial,
-        status,
-        expires_at,
-        metadata: payload.metadata.clone(),
-    };
-
-    match init_root_ca_execute(&state, input).await {
-        Ok(output) => Ok(Json(
-            serde_json::json!({"root_ca_id": output.root_ca_id, "ceremony_id": output.ceremony_id}),
-        )),
-        Err(error) => {
-            let _ = state
-                .audit_service
-                .record_failure(
-                    &context,
-                    AuditAction::CaInitialize,
-                    "Root CA database commit failed after vHSM generation".into(),
-                )
-                .await;
-            match error {
-                AppError::ValidationError(message) => {
-                    Err((axum::http::StatusCode::CONFLICT, message))
-                }
-                _ => Err((
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    "operation failed".into(),
-                )),
-            }
-        }
-    }
+    Ok(Json(serde_json::json!({
+        "root_ca_id": output.root_ca_id,
+        "ceremony_id": output.ceremony_id
+    })))
 }
 
 pub async fn post_sign_intermediate(

@@ -12,7 +12,9 @@ use crate::{
             repository::AuditRepository,
             service::AuditService,
         },
-        crypto::{EncryptedEnvelope, GeneratedDataKey, KmsCryptoService, RawKeyPair},
+        crypto::{
+            EncryptedEnvelope, GeneratedDataKey, GeneratedRootCa, KmsCryptoService, RawKeyPair,
+        },
         keys::models::{KeyAlgorithm, ServiceId},
     },
     errors::{AppError, AppResult},
@@ -60,6 +62,18 @@ impl KmsCryptoService for CountingCrypto {
         _algorithm: KeyAlgorithm,
         _context: CiphertextContext,
     ) -> AppResult<GeneratedDataKey> {
+        Err(AppError::Internal("unused test operation".into()))
+    }
+
+    async fn generate_root_ca(
+        &self,
+        _ca_tag: &str,
+        _algorithm: &str,
+    ) -> AppResult<GeneratedRootCa> {
+        Err(AppError::Internal("unused test operation".into()))
+    }
+
+    async fn load_root_ca(&self, _ca_tag: &str, _encrypted: &[u8]) -> AppResult<()> {
         Err(AppError::Internal("unused test operation".into()))
     }
 

@@ -342,7 +342,7 @@ mod tests {
     use super::*;
     use crate::domain::audit::models::AuditLog;
     use crate::domain::audit::repository::AuditRepository;
-    use crate::domain::crypto::{GeneratedDataKey, KeyAlgorithm, RawKeyPair};
+    use crate::domain::crypto::{GeneratedDataKey, GeneratedRootCa, KeyAlgorithm, RawKeyPair};
     use crate::domain::keys::models::{KeyPairEntity, KeyPurpose, KeyStatus, ServiceId};
     use crate::domain::keys::repository::{RewrapJobClaim, RewrapKeyUpdate};
     use chrono::Utc;
@@ -676,6 +676,18 @@ mod tests {
             _algorithm: KeyAlgorithm,
             _context: kms_core::crypto::envelope::CiphertextContext,
         ) -> AppResult<GeneratedDataKey> {
+            Err(AppError::Internal("unused test method".into()))
+        }
+
+        async fn generate_root_ca(
+            &self,
+            _ca_tag: &str,
+            _algorithm: &str,
+        ) -> AppResult<GeneratedRootCa> {
+            Err(AppError::Internal("unused test method".into()))
+        }
+
+        async fn load_root_ca(&self, _ca_tag: &str, _encrypted: &[u8]) -> AppResult<()> {
             Err(AppError::Internal("unused test method".into()))
         }
     }

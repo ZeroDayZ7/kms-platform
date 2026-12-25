@@ -1,6 +1,7 @@
 use crate::errors::{AppError, AppResult};
 use kms_core::crypto::envelope::CiphertextContext;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use zeroize::Zeroizing;
 
 /// vHSM boundary is a local Unix domain socket trust boundary. The socket path is not an
 /// authenticated channel; it relies on filesystem permissions and process confinement. We keep
@@ -103,6 +104,38 @@ impl VhsmClient {
         Err(AppError::RuntimeError(
             "vHSM Unix Domain Sockets są wspierane wyłącznie na systemach Unix/Linux.".to_string(),
         ))
+    }
+
+    pub async fn generate_root_ca(
+        &self,
+        ca_tag: &str,
+        algorithm: &str,
+    ) -> AppResult<(
+        Zeroizing<Vec<u8>>,
+        Zeroizing<Vec<u8>>,
+        u32,
+        String,
+        Option<String>,
+    )> {
+        kms_core::hsm::client::generate_root_ca_via_hsm(
+            &self.socket_path,
+            ca_tag,
+            algorithm,
+            Some(std::time::Duration::from_secs(self.timeout_secs)),
+        )
+        .await
+        .map_err(Into::into)
+    }
+
+    pub async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()> {
+        kms_core::hsm::client::load_root_ca_via_hsm(
+            &self.socket_path,
+            ca_tag,
+            encrypted_private_key,
+            Some(std::time::Duration::from_secs(self.timeout_secs)),
+        )
+        .await
+        .map_err(Into::into)
     }
 
     pub async fn status(&self) -> AppResult<u32> {

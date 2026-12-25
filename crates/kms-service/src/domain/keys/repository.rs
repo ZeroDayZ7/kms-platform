@@ -11,6 +11,43 @@ use uuid::Uuid;
 use crate::domain::audit::models::AuditLog;
 use crate::domain::crypto::EncryptedEnvelope;
 
+#[derive(Debug, Clone)]
+pub struct RootCaRegistration {
+    pub id: Uuid,
+    pub ca_tag: String,
+    pub algorithm: String,
+    pub public_key: Vec<u8>,
+    pub encrypted_private_key: Vec<u8>,
+    pub certificate_pem: String,
+    pub serial_number: String,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RootCaPrivateKeyEnvelope {
+    pub encrypted_private_key: Vec<u8>,
+}
+
+/// Persistence operations required by Root CA initialization and loading.
+/// Implementations keep the CA row and its creation audit event atomic.
+pub trait RootCaRepository: Send + Sync {
+    fn exists_by_tag(
+        &self,
+        ca_tag: &str,
+    ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
+
+    fn loadable_private_key_by_tag(
+        &self,
+        ca_tag: &str,
+    ) -> impl std::future::Future<Output = AppResult<Option<RootCaPrivateKeyEnvelope>>> + Send;
+
+    fn create_with_audit(
+        &self,
+        registration: RootCaRegistration,
+        audit: AuditLog,
+    ) -> impl std::future::Future<Output = AppResult<()>> + Send;
+}
+
 pub trait KeyRepository: Send + Sync {
     fn get_authoritative_master_key_version(
         &self,
