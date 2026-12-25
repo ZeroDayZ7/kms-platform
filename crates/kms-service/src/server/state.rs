@@ -2,7 +2,8 @@
 use crate::application::use_cases::{
     DecryptDataUseCase, EncryptDataUseCase, GenerateDataKeyUseCase, GenerateKeyPairUseCase,
     GetPrivateKeyUseCase, GetPublicKeyUseCase, GetSymmetricKeyUseCase, InitRootCaUseCase,
-    LoadRootCaUseCase, RotateKeyUseCase, SignDataUseCase,
+    ListAuditLogsUseCase, LoadRootCaUseCase, RegisterMasterKeyActivationUseCase, RotateKeyUseCase,
+    SignDataUseCase, VerifyAuditChainUseCase,
 };
 use crate::config::Settings;
 use crate::config::iam_json::IamCredentialPolicy;
@@ -43,6 +44,13 @@ pub type ConcreteInitRootCaUseCase =
     InitRootCaUseCase<PgRootCaRepository, PgAuditRepository, VhsmCryptoService>;
 pub type ConcreteLoadRootCaUseCase =
     LoadRootCaUseCase<PgRootCaRepository, PgAuditRepository, VhsmCryptoService>;
+pub type ConcreteVerifyAuditChainUseCase = VerifyAuditChainUseCase<PgAuditRepository>;
+pub type ConcreteListAuditLogsUseCase = ListAuditLogsUseCase<PgAuditRepository>;
+pub type ConcreteRegisterMasterKeyActivationUseCase = RegisterMasterKeyActivationUseCase<
+    PgAuditRepository,
+    VhsmCryptoService,
+    KeyCacheActivationNotifier,
+>;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct KeyCacheKey {
@@ -212,6 +220,33 @@ impl KeyCache {
     }
 }
 
+pub struct KeyCacheActivationNotifier {
+    key_cache: Arc<KeyCache>,
+    redis_manager: Option<Arc<RedisManager>>,
+}
+
+impl KeyCacheActivationNotifier {
+    fn new(key_cache: Arc<KeyCache>, redis_manager: Option<Arc<RedisManager>>) -> Self {
+        Self {
+            key_cache,
+            redis_manager,
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::application::use_cases::MasterKeyActivationNotifier for KeyCacheActivationNotifier {
+    async fn invalidate_after_activation(&self, ceremony_id: uuid::Uuid) {
+        self.key_cache.clear();
+        if let Some(redis) = &self.redis_manager {
+            let event = format!("master-key-activated:{ceremony_id}");
+            if let Err(error) = redis.publish_key_cache_invalidation(&event).await {
+                tracing::warn!(?error, %ceremony_id, "Master Key activation was audited, but cache invalidation publication failed");
+            }
+        }
+    }
+}
+
 pub struct UseCases {
     pub encrypt_data: Arc<ConcreteEncryptDataUseCase>,
     pub decrypt_data: Arc<ConcreteDecryptDataUseCase>,
@@ -224,6 +259,9 @@ pub struct UseCases {
     pub sign_data: Arc<ConcreteSignDataUseCase>,
     pub init_root_ca: Arc<ConcreteInitRootCaUseCase>,
     pub load_root_ca: Arc<ConcreteLoadRootCaUseCase>,
+    pub verify_audit: Arc<ConcreteVerifyAuditChainUseCase>,
+    pub list_audit_logs: Arc<ConcreteListAuditLogsUseCase>,
+    pub register_master_key_activation: Arc<ConcreteRegisterMasterKeyActivationUseCase>,
 }
 
 #[derive(Clone)]
@@ -249,13 +287,18 @@ impl AppState {
         shutdown_token: CancellationToken,
     ) -> AppResult<Self> {
         let pg_pool = init_postgres(&settings.database).await?;
-        let audit_report = crate::handlers::audit::verify_full_chain(&pg_pool).await?;
-        if !audit_report.ok {
-            return Err(crate::errors::AppError::Conflict(format!(
-                "Audit history/checkpoint integrity verification failed: {}",
-                audit_report.errors.join("; ")
-            )));
-        }
+        let audit_repo = Arc::new(PgAuditRepository::new(pg_pool.clone()));
+        let audit_service = Arc::new(AuditService::new(audit_repo.clone()));
+        let compiled_acl = Arc::new(settings.acl.compile());
+        let verify_audit_use_case = Arc::new(VerifyAuditChainUseCase::new(
+            audit_repo.clone(),
+            compiled_acl.clone(),
+        ));
+        verify_audit_use_case.verify_at_startup().await?;
+        let list_audit_logs_use_case = Arc::new(ListAuditLogsUseCase::new(
+            audit_repo.clone(),
+            compiled_acl.clone(),
+        ));
 
         let redis_manager = if settings.redis.enabled {
             Some(Arc::new(RedisManager::new(&settings.redis).await?))
@@ -277,9 +320,7 @@ impl AppState {
             pg_pool.clone(),
             redis_manager.clone(),
         ));
-        let audit_repo = Arc::new(PgAuditRepository::new(pg_pool.clone()));
         let root_ca_repo = Arc::new(PgRootCaRepository::new(pg_pool.clone()));
-        let audit_service = Arc::new(AuditService::new(audit_repo.clone()));
         let key_cache = Arc::new(KeyCache::new());
         if let Some(redis) = redis_manager.as_ref() {
             start_key_cache_invalidation_listener(
@@ -288,13 +329,15 @@ impl AppState {
                 shutdown_token.clone(),
             );
         }
-        let compiled_acl = Arc::new(settings.acl.compile());
-
         let vhsm_client = Arc::new(VhsmClient::new(
             &settings.crypto.hsm_socket_path,
             settings.crypto.hsm_timeout_secs,
         ));
         let crypto_service = Arc::new(VhsmCryptoService::new(vhsm_client));
+        let activation_notifier = Arc::new(KeyCacheActivationNotifier::new(
+            key_cache.clone(),
+            redis_manager.clone(),
+        ));
 
         let provider_factory = Arc::new(ProviderFactory::new(Arc::new(
             settings.providers_acl.clone(),
@@ -439,8 +482,16 @@ impl AppState {
             root_ca_repo,
             audit_service.clone(),
             crypto_service.clone(),
-            compiled_acl,
+            compiled_acl.clone(),
         ));
+        let register_master_key_activation_use_case =
+            Arc::new(RegisterMasterKeyActivationUseCase::new(
+                audit_repo.clone(),
+                audit_service.clone(),
+                crypto_service.clone(),
+                activation_notifier,
+                compiled_acl,
+            ));
 
         Ok(Self {
             settings,
@@ -456,6 +507,9 @@ impl AppState {
                 sign_data: sign_data_use_case,
                 init_root_ca: init_root_ca_use_case,
                 load_root_ca: load_root_ca_use_case,
+                verify_audit: verify_audit_use_case,
+                list_audit_logs: list_audit_logs_use_case,
+                register_master_key_activation: register_master_key_activation_use_case,
             }),
             rate_limiter,
             nonce_store,

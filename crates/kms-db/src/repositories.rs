@@ -3,6 +3,8 @@ use kms_core::audit::{AuditHashInput, AuditHashVersion, compute_audit_hash};
 use sqlx::{FromRow, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
+pub use kms_core::audit::AUDIT_CHAIN_GENESIS_HASH;
+
 #[derive(Debug, Clone, FromRow)]
 pub struct AuditRow {
     pub id: Uuid,
@@ -48,9 +50,6 @@ pub struct AppendedAuditEvent {
     pub hash: String,
     pub hash_version: AuditHashVersion,
 }
-
-pub const AUDIT_CHAIN_GENESIS_HASH: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
 
 pub const AUDIT_CHAIN_LOCK_KEY: i64 = 0x4B4D535F41554449_i64;
 

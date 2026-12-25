@@ -1005,7 +1005,9 @@ mod tests {
         let checkpoint = AuditQueries::checkpoint(&pool)
             .await
             .expect("durable audit checkpoint must be readable");
-        let report = crate::handlers::audit::verify_rows(&rows, &checkpoint, true, None);
+        let audit_rows = rows.into_iter().map(Into::into).collect::<Vec<_>>();
+        let report =
+            crate::application::use_cases::audit::verify_rows(&audit_rows, &checkpoint, true, None);
         assert!(
             report.ok,
             "audit chain must remain linear: {:?}",
