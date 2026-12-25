@@ -17,7 +17,8 @@ use crate::infrastructure::crypto::kms_service::VhsmCryptoService;
 use crate::infrastructure::crypto::vhsm_client::VhsmClient;
 use crate::infrastructure::identity::SpiffeX509IdentityProvider;
 use crate::infrastructure::postgres::{
-    PgAuditRepository, PgKeyRepository, PgRootCaRepository, init_postgres,
+    PgAuditRepository, PgCredentialProvisioningRepository, PgKeyRepository, PgRootCaRepository,
+    init_postgres,
 };
 use crate::infrastructure::providers::ProviderFactory;
 use crate::infrastructure::redis::client::RedisManager;
@@ -274,6 +275,7 @@ pub struct AppState {
     pub redis_manager: Option<Arc<RedisManager>>,
     pub key_repo: Arc<PgKeyRepository>,
     pub audit_service: Arc<AuditService<PgAuditRepository>>,
+    pub credential_repository: Arc<PgCredentialProvisioningRepository>,
     pub crypto_service: Arc<VhsmCryptoService>,
     pub key_cache: Arc<KeyCache>,
     pub iam_policy: Arc<IamCredentialPolicy>,
@@ -320,6 +322,8 @@ impl AppState {
             pg_pool.clone(),
             redis_manager.clone(),
         ));
+        let credential_repository =
+            Arc::new(PgCredentialProvisioningRepository::new(pg_pool.clone()));
         let root_ca_repo = Arc::new(PgRootCaRepository::new(pg_pool.clone()));
         let key_cache = Arc::new(KeyCache::new());
         if let Some(redis) = redis_manager.as_ref() {
@@ -517,6 +521,7 @@ impl AppState {
             redis_manager,
             key_repo,
             audit_service,
+            credential_repository,
             crypto_service,
             key_cache,
             iam_policy,

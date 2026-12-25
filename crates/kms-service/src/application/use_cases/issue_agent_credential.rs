@@ -1,14 +1,15 @@
-use chrono::{DateTime, Utc};
-use kms_db::{
-    Postgres, Transaction,
-    repositories::{AuditEvent, AuditQueries, CredentialQueries},
+pub use crate::domain::credentials::ProvisioningStatus;
+use crate::domain::credentials::{
+    ActiveCredentialRecord, CredentialProvisioningRecord, CredentialProvisioningRepository,
+    ProvisioningAuditRecord, ProvisioningFinalizeError, StartProvisioningResult,
 };
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::crypto::KmsCryptoService;
+use crate::domain::crypto::{KeyAlgorithm, KmsCryptoService};
 use crate::{
-    domain::audit::models::{AuditAction, RequestContext},
+    domain::audit::models::{AuditAction, AuditLog},
     errors::{AppError, AppResult},
     server::state::AppState,
 };
@@ -31,38 +32,6 @@ pub struct IssueAgentCredentialInput {
     pub target_type: String,
     pub resource: String,
     pub ttl_seconds: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProvisioningStatus {
-    Pending,
-    Provisioning,
-    Active,
-    Failed,
-    Revoking,
-}
-
-impl ProvisioningStatus {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "PENDING",
-            Self::Provisioning => "PROVISIONING",
-            Self::Active => "ACTIVE",
-            Self::Failed => "FAILED",
-            Self::Revoking => "REVOKING",
-        }
-    }
-
-    pub fn can_transition_to(self, next: Self) -> bool {
-        matches!(
-            (self, next),
-            (Self::Pending, Self::Provisioning)
-                | (Self::Provisioning, Self::Active)
-                | (Self::Provisioning, Self::Failed)
-                | (Self::Active, Self::Revoking)
-                | (Self::Failed, Self::Revoking)
-        )
-    }
 }
 
 #[derive(Debug, Serialize)]
@@ -149,29 +118,41 @@ impl IssueAgentCredentialUseCase {
         Ok(())
     }
 
+    pub async fn execute_batch(
+        state: &AppState,
+        inputs: Vec<IssueAgentCredentialInput>,
+    ) -> AppResult<Vec<IssueAgentCredentialOutput>> {
+        Self::validate_batch_acl(state, &inputs)?;
+        let mut outputs = Vec::with_capacity(inputs.len());
+        for input in inputs {
+            outputs.push(Self::execute(state, input).await?);
+        }
+        Ok(outputs)
+    }
+
     pub async fn execute(
         state: &AppState,
         input: IssueAgentCredentialInput,
     ) -> AppResult<IssueAgentCredentialOutput> {
-        let target_type_clean = input.target_type.to_lowercase();
+        let target_type_clean = input.target_type.trim().to_lowercase();
         let action = format!("kms:credentials:provision:{target_type_clean}");
 
         Self::validate_acl(state, &input)?;
 
         // 2. Pobranie connection string admina dla docelowej bazy
-        let target_row: Option<(Uuid, Vec<u8>, Option<String>, String)> =
-            CredentialQueries::fetch_target_resource(&state.db, &input.target_service)
-                .await
-                .map_err(|err| {
-                    AppError::database_error_with_source(
-                        format!("Database operation failed: {err}"),
-                        err,
-                    )
-                })?;
+        let target_row = state
+            .credential_repository
+            .fetch_target_resource(&input.target_service)
+            .await?;
 
         let (target_id, conn_encrypted, db_default_role, stored_target_type) =
             match target_row.as_ref() {
-                Some(v) => (v.0, v.1.clone(), v.2.clone(), v.3.clone()),
+                Some(resource) => (
+                    resource.id,
+                    resource.encrypted_connection.clone(),
+                    resource.default_role.clone(),
+                    resource.target_type.clone(),
+                ),
                 None => {
                     return Err(AppError::NotFound(format!(
                         "Target resource not found: {}",
@@ -240,95 +221,14 @@ impl IssueAgentCredentialUseCase {
         };
 
         let created_at = Utc::now();
-        let expires_at = created_at + chrono::Duration::seconds(input.ttl_seconds as i64);
+        let (ttl_seconds, expires_at) = credential_expiry(created_at, input.ttl_seconds)?;
 
-        if let Some((active_id, active_encrypted_blob, active_expires_at)) =
-            CredentialQueries::fetch_latest_active_provisioned_credential_for_service_target(
-                &state.db,
-                &input.caller_service,
-                target_id,
-            )
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?
+        if let Some(active) = state
+            .credential_repository
+            .find_latest_active(&input.caller_service, target_id)
+            .await?
         {
-            tracing::info!(
-                caller = %input.caller_service,
-                target = %input.target_service,
-                credential_id = %active_id,
-                "[Idempotency] Found existing active provisioned credential for caller+target; returning it"
-            );
-
-            tracing::debug!(
-                operation = "decrypt_existing_credential",
-                service = %input.caller_service,
-                target_id = %target_id,
-                encrypted_len = active_encrypted_blob.len(),
-                "Checking existing provisioned credential metadata"
-            );
-
-            let plaintext_bytes = match state
-                .crypto_service
-                .decrypt_bytes(
-                    &active_encrypted_blob,
-                    CiphertextContext::new(
-                        EncryptionPurpose::ProvisionedCredential,
-                        format!(
-                            "credential:{active_id}:service:{}:target:{target_id}",
-                            input.caller_service
-                        ),
-                    ),
-                )
-                .await
-            {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::error!(operation = "[DBG] decrypt_existing_failed", service = %input.caller_service, target_id = %target_id, error = %e, "Failed to decrypt stored credential");
-                    return Err(AppError::crypto_error_with_source(
-                        format!("Failed to decrypt stored credential: {e}"),
-                        e,
-                    ));
-                }
-            };
-
-            tracing::debug!(
-                operation = "decrypted_existing_credential",
-                service = %input.caller_service,
-                target_id = %target_id,
-                plaintext_len = plaintext_bytes.len(),
-                "Existing credential decrypt succeeded"
-            );
-
-            // Parse JSON payload {u: username, p: password}
-            #[derive(serde::Deserialize)]
-            struct CredentialPayload {
-                u: String,
-                p: String,
-            }
-
-            let payload: CredentialPayload = match serde_json::from_slice(&plaintext_bytes) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(operation = "[DBG] existing_credential_not_json", service = %input.caller_service, target_id = %target_id, err = ?e, "Decrypted credential is not JSON - returning base64 encoded value as password");
-                    return Ok(IssueAgentCredentialOutput {
-                        credential_id: active_id,
-                        username: String::new(),
-                        password: BASE64.encode(&plaintext_bytes),
-                        expires_at: active_expires_at,
-                    });
-                }
-            };
-
-            return Ok(IssueAgentCredentialOutput {
-                credential_id: active_id,
-                username: payload.u,
-                password: payload.p,
-                expires_at: active_expires_at,
-            });
+            return decode_existing_credential(state, &input, target_id, active).await;
         }
 
         // Resolve granted_role: prefer DB-configured `default_role`, otherwise fall back to convention
@@ -340,19 +240,18 @@ impl IssueAgentCredentialUseCase {
 
         let username = generate_unique_username(&input.caller_service);
 
-        // 3. Generowanie poświadczeń przez vHSM (wykonujemy dopiero gdy nie ma aktywnego rekordu)
-        let (kek_id, kek_version) = CredentialQueries::fetch_latest_kek_id(&state.db, "kms-system")
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?
+        let provider_type = normalize_provider_type(&target_type_clean);
+        let provider = state.provider_factory.get(&provider_type)?;
+        let (kek_id, kek_version) = state
+            .credential_repository
+            .fetch_latest_kek("kms-system")
+            .await?
             .ok_or_else(|| {
                 AppError::KeyNotFound("No active KEK found for kms-system".to_string())
             })?;
 
+        // Generate/wrap in vHSM before creating a durable provisioning intent. No external
+        // provider side effect occurs until that intent and its start audit have committed.
         let generated = generate_secure_credential(
             &state.crypto_service,
             Some(kek_id),
@@ -360,39 +259,17 @@ impl IssueAgentCredentialUseCase {
             DEFAULT_PASSWORD_LEN,
         )
         .await?;
-
-        // 4. Rozpoczęcie transakcji SQL w KMS
-        let mut tx: Transaction<'_, Postgres> = state.db.begin().await.map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-        // 4.1 Unieważnienie starych, aktywnych poświadczeń dla tego caller
-        CredentialQueries::revoke_active_credentials_for_target(
-            &mut tx,
-            &input.caller_service,
-            target_id,
-        )
-        .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
-        // 5. Zapis pośredniego rekordu lifecycle do KMS przed utworzeniem konta zewnętrznego
-        // Build encrypted_credentials payload containing username and plaintext password, then encrypt
         #[derive(serde::Serialize)]
         struct CredentialPayload<'a> {
             u: &'a str,
             p: &'a str,
         }
-
-        let payload = CredentialPayload {
+        let payload_bytes = serde_json::to_vec(&CredentialPayload {
             u: &username,
             p: generated.plaintext_password.as_str(),
-        };
-        let payload_bytes = serde_json::to_vec(&payload).map_err(|e| {
-            AppError::Internal(format!("Failed to serialize credential payload: {e}"))
-        })?;
+        })
+        .map_err(|_| AppError::SerializationError("Invalid credential payload".into()))?;
         let payload_zero = zeroize::Zeroizing::new(payload_bytes);
-
         let encrypted_blob = state
             .crypto_service
             .encrypt(
@@ -405,159 +282,274 @@ impl IssueAgentCredentialUseCase {
                     ),
                 ),
             )
-            .await
-            .map_err(|e| {
-                AppError::crypto_error_with_source(
-                    format!("Failed to encrypt credential payload: {e}"),
-                    e,
-                )
-            })?;
-
-        insert_provisioned_credential_tx(
-            &mut tx,
-            ProvisionedCredentialWrite {
-                id: generated.credential_id,
-                service_id: input.caller_service.clone(),
-                target_id,
-                encrypted_credentials: encrypted_blob.ciphertext.clone(),
-                granted_role: granted_role_owned.clone(),
-                kek_id,
-                kek_version,
-                expires_at,
-                status: ProvisioningStatus::Provisioning.as_str().to_string(),
-            },
-        )
-        .await?;
-
-        // 6. Utworzenie użytkownika bezpośrednio u target providera (np. Postgres)
-        let provider = state.provider_factory.get(&target_type_clean)?;
-
-        let audit_context = RequestContext {
-            operation_id: generated.credential_id.to_string(),
-            nonce: None,
-            actor_id: crate::domain::keys::models::ServiceId(input.caller_service.clone()),
-            ip: None,
-            user_agent: None,
-        };
-        state
-            .audit_service
-            .record_started(
-                &audit_context,
-                AuditAction::IssueAgentCredential,
-                Some(serde_json::json!({
-                    "credential_id": generated.credential_id,
-                    "target_service": input.target_service,
-                    "target_type": target_type_clean,
-                })),
-            )
             .await?;
-
         let secret_bytes = BASE64
             .decode(generated.plaintext_password.as_str())
-            .map_err(|e| {
-                AppError::ValidationError(format!("Invalid base64 password from vHSM: {e}"))
-            })?;
+            .map_err(|_| AppError::ValidationError("Invalid credential from vHSM".into()))?;
         let secret_zero = zeroize::Zeroizing::new(secret_bytes);
+        let started_audit = provisioning_audit_record(
+            &input,
+            generated.credential_id,
+            "RECORDED",
+            None,
+            Some(serde_json::json!({
+                "credential_id": generated.credential_id,
+                "target_service": input.target_service,
+                "target_type": target_type_clean,
+            })),
+            created_at,
+        )?;
+        match state
+            .credential_repository
+            .start_provisioning(
+                CredentialProvisioningRecord {
+                    id: generated.credential_id,
+                    service_id: input.caller_service.clone(),
+                    target_id,
+                    encrypted_credentials: encrypted_blob.ciphertext,
+                    granted_role: granted_role_owned.clone(),
+                    kek_id,
+                    kek_version,
+                    expires_at,
+                },
+                started_audit,
+            )
+            .await?
+        {
+            StartProvisioningResult::Started => {}
+            StartProvisioningResult::ExistingActive(active) => {
+                return decode_existing_credential(state, &input, target_id, active).await;
+            }
+            StartProvisioningResult::InProgress => {
+                return Err(AppError::Conflict(
+                    "Credential provisioning is already in progress for this service and target"
+                        .into(),
+                ));
+            }
+        }
 
-        // For Postgres provider, pass the `granted_role_owned` so the DB role used for grants
-        // can come from the `default_role` column. For other providers, they still expect
-        // the caller_service identifier.
-        let provider_result = provider
+        // The provider call is intentionally outside every PostgreSQL transaction.
+
+        let provider_credential = match provider
             .create_user(
                 &admin_conn,
                 &input.caller_service,
                 &username,
-                // For Postgres use the granted_role, for others pass None
-                if target_type_clean == "postgres" {
-                    Some(granted_role_owned.as_str())
-                } else {
-                    None
-                },
-                input.ttl_seconds as i64,
+                (provider_type == "postgres").then_some(granted_role_owned.as_str()),
+                ttl_seconds,
                 Some(secret_zero.as_ref()),
             )
-            .await;
-
-        drop(secret_zero);
-
-        let provider_credential = match provider_result {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tx.rollback().await;
+            .await
+        {
+            Ok(credential) => credential,
+            Err(error) => {
+                let uncertain_audit = provisioning_audit_record(
+                    &input,
+                    generated.credential_id,
+                    "FAILURE",
+                    Some("External provider result is uncertain; reconciliation is required"),
+                    Some(serde_json::json!("provider_outcome_uncertain")),
+                    Utc::now(),
+                )?;
                 state
-                    .audit_service
-                    .record_failure(
-                        &audit_context,
-                        AuditAction::IssueAgentCredential,
-                        "External credential provisioning failed".into(),
-                    )
+                    .credential_repository
+                    .mark_revoking(generated.credential_id, uncertain_audit)
                     .await?;
-                return Err(e);
+                return Err(error);
             }
         };
+        drop(secret_zero);
 
-        let finalize_result = async move {
-            update_provisioned_credential_status_tx(
-                &mut tx,
+        let success_audit = ProvisioningAuditRecord {
+            caller_service: input.caller_service.clone(),
+            target_service: input.target_service.clone(),
+            action: action.clone(),
+            algorithm: "db-credentials".into(),
+            status: "Success".into(),
+            reason: Some("agent credential provisioned".into()),
+            request_id: Some(generated.credential_id.to_string()),
+            operation_id: Some(generated.credential_id.to_string()),
+            target_id: Some(generated.credential_id.to_string()),
+            metadata: Some("credential_provisioned".into()),
+            created_at,
+        };
+        match state
+            .credential_repository
+            .finalize_provisioning(
                 generated.credential_id,
-                ProvisioningStatus::Active.as_str(),
-            )
-            .await?;
-            insert_audit_log_tx(
-                &mut tx,
                 &input.caller_service,
-                &input.target_service,
-                &action,
-                &generated.credential_id,
-                created_at,
+                target_id,
+                success_audit,
             )
-            .await?;
-            tx.commit().await.map_err(|error| {
-                AppError::database_error_with_source("Credential DB commit failed", error)
-            })?;
-            Ok::<(), AppError>(())
-        }
-        .await;
-
-        if finalize_result.is_err() {
-            if provider
-                .revoke_user(&admin_conn, &provider_credential.username)
-                .await
-                .is_err()
-            {
-                state
-                    .audit_service
-                    .record_failure(
-                        &audit_context,
-                        AuditAction::IssueAgentCredential,
-                        "Database finalization and provider compensation failed".into(),
-                    )
-                    .await?;
-                return Err(AppError::Internal(
-                    "Credential provisioning could not be finalized or compensated".into(),
-                ));
+            .await
+        {
+            Ok(()) => Ok(IssueAgentCredentialOutput {
+                credential_id: generated.credential_id,
+                username: provider_credential.username,
+                password: generated.plaintext_password.as_str().to_string(),
+                expires_at,
+            }),
+            Err(ProvisioningFinalizeError::OutcomeUnknown(error)) => {
+                // PostgreSQL may have committed despite a connection error. Do not compensate
+                // the external account until a read/reconciliation determines durable state.
+                Err(error)
             }
-            state
-                .audit_service
-                .record_failure(
-                    &audit_context,
-                    AuditAction::IssueAgentCredential,
-                    "Database finalization failed; external credential was revoked".into(),
+            Err(ProvisioningFinalizeError::RolledBack(_error)) => {
+                Err(compensate_known_finalize_failure(
+                    state.credential_repository.as_ref(),
+                    provider.as_ref(),
+                    &admin_conn,
+                    &provider_credential.username,
+                    &input,
+                    generated.credential_id,
                 )
-                .await?;
-            return Err(AppError::Internal("Credential provisioning failed".into()));
+                .await?)
+            }
         }
-
-        Ok(IssueAgentCredentialOutput {
-            credential_id: generated.credential_id,
-            username: provider_credential.username,
-            password: generated.plaintext_password.as_str().to_string(),
-            expires_at,
-        })
     }
 }
 
 // --- Funkcje pomocnicze ---
+
+async fn decode_existing_credential(
+    state: &AppState,
+    input: &IssueAgentCredentialInput,
+    target_id: Uuid,
+    active: ActiveCredentialRecord,
+) -> AppResult<IssueAgentCredentialOutput> {
+    let plaintext_bytes = state
+        .crypto_service
+        .decrypt_bytes(
+            &active.encrypted_credentials,
+            CiphertextContext::new(
+                EncryptionPurpose::ProvisionedCredential,
+                format!(
+                    "credential:{}:service:{}:target:{target_id}",
+                    active.id, input.caller_service
+                ),
+            ),
+        )
+        .await
+        .map_err(|error| {
+            AppError::crypto_error_with_source("Failed to decrypt stored credential", error)
+        })?;
+    #[derive(serde::Deserialize)]
+    struct CredentialPayload {
+        u: String,
+        p: String,
+    }
+    match serde_json::from_slice::<CredentialPayload>(&plaintext_bytes) {
+        Ok(payload) => Ok(IssueAgentCredentialOutput {
+            credential_id: active.id,
+            username: payload.u,
+            password: payload.p,
+            expires_at: active.expires_at,
+        }),
+        Err(_) => Ok(IssueAgentCredentialOutput {
+            credential_id: active.id,
+            username: String::new(),
+            password: BASE64.encode(&plaintext_bytes),
+            expires_at: active.expires_at,
+        }),
+    }
+}
+
+fn provisioning_audit_record(
+    input: &IssueAgentCredentialInput,
+    credential_id: Uuid,
+    status: &str,
+    reason: Option<&str>,
+    details: Option<serde_json::Value>,
+    created_at: DateTime<Utc>,
+) -> AppResult<ProvisioningAuditRecord> {
+    let metadata = AuditLog::sanitize_details(details)
+        .map(|details| serde_json::to_string(&details))
+        .transpose()
+        .map_err(|_| AppError::SerializationError("Invalid provisioning audit metadata".into()))?;
+    Ok(ProvisioningAuditRecord {
+        caller_service: input.caller_service.clone(),
+        // AuditService::record_internal uses the caller as target when no target is specified.
+        target_service: input.caller_service.clone(),
+        action: format!("{:?}", AuditAction::IssueAgentCredential),
+        algorithm: KeyAlgorithm::AES256GCM.as_str().to_string(),
+        status: status.into(),
+        reason: AuditLog::sanitize_reason(reason),
+        request_id: Some(credential_id.to_string()),
+        operation_id: Some(credential_id.to_string()),
+        target_id: None,
+        metadata,
+        created_at,
+    })
+}
+
+fn normalize_provider_type(target_type: &str) -> String {
+    match target_type.trim().to_ascii_lowercase().as_str() {
+        "postgresql" => "postgres".into(),
+        value => value.into(),
+    }
+}
+
+fn credential_expiry(
+    created_at: DateTime<Utc>,
+    ttl_seconds: u64,
+) -> AppResult<(i64, DateTime<Utc>)> {
+    let ttl_seconds = i64::try_from(ttl_seconds)
+        .map_err(|_| AppError::ValidationError("Credential TTL is too large".into()))?;
+    if ttl_seconds <= 0 {
+        return Err(AppError::ValidationError(
+            "Credential TTL must be positive".into(),
+        ));
+    }
+    let expires_at = created_at
+        .checked_add_signed(chrono::Duration::seconds(ttl_seconds))
+        .ok_or_else(|| AppError::ValidationError("Credential expiry is out of range".into()))?;
+    Ok((ttl_seconds, expires_at))
+}
+
+async fn compensate_known_finalize_failure(
+    repository: &dyn CredentialProvisioningRepository,
+    provider: &dyn crate::infrastructure::providers::TargetResourceProvider,
+    admin_connection: &str,
+    username: &str,
+    input: &IssueAgentCredentialInput,
+    credential_id: Uuid,
+) -> AppResult<AppError> {
+    let revoking_audit = provisioning_audit_record(
+        input,
+        credential_id,
+        "FAILURE",
+        Some("Database finalization failed; provider compensation was requested"),
+        Some(serde_json::json!("compensation_requested")),
+        Utc::now(),
+    )?;
+    if let Err(error) = repository
+        .mark_revoking(credential_id, revoking_audit)
+        .await
+    {
+        tracing::error!(%credential_id, error = %error, "Could not persist compensation intent");
+    }
+
+    match provider.revoke_user(admin_connection, username).await {
+        Ok(()) => {
+            let failed_audit = provisioning_audit_record(
+                input,
+                credential_id,
+                "FAILURE",
+                Some("Database finalization failed; external credential was revoked"),
+                Some(serde_json::json!("compensated")),
+                Utc::now(),
+            )?;
+            repository.mark_failed(credential_id, failed_audit).await?;
+            Ok(AppError::Internal("Credential provisioning failed".into()))
+        }
+        Err(error) => {
+            tracing::error!(%credential_id, error = %error, "Credential compensation failed; leave REVOKING intent for reconciliation");
+            Ok(AppError::Internal(
+                "Credential provisioning requires reconciliation".into(),
+            ))
+        }
+    }
+}
 
 pub fn generate_unique_username(caller_service: &str) -> String {
     let mut safe_prefix = caller_service
@@ -585,25 +577,6 @@ pub fn generate_unique_username(caller_service: &str) -> String {
 
 pub fn build_generic_username(caller_service: &str, _target_service: &str) -> String {
     generate_unique_username(caller_service)
-}
-
-pub async fn fetch_latest_kek_id(
-    db: &kms_db::PgPool,
-    target_service_id: &str,
-) -> AppResult<(Uuid, i32)> {
-    let kek = CredentialQueries::fetch_latest_kek_id(db, target_service_id)
-        .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?
-        .ok_or_else(|| {
-            AppError::KeyNotFound(format!(
-                "No active AES256GCM KEK found for {}",
-                target_service_id
-            ))
-        })?;
-
-    Ok(kek)
 }
 
 pub async fn generate_secure_credential(
@@ -642,98 +615,172 @@ pub async fn generate_secure_credential(
     })
 }
 
-// --- Funkcje pomocnicze transakcyjne ---
-
-#[derive(Debug, Clone)]
-pub struct ProvisionedCredentialWrite {
-    pub id: Uuid,
-    pub service_id: String,
-    pub target_id: Uuid,
-    pub encrypted_credentials: Vec<u8>,
-    pub granted_role: String,
-    pub kek_id: Uuid,
-    pub kek_version: i32,
-    pub expires_at: DateTime<Utc>,
-    pub status: String,
-}
-
-pub async fn insert_provisioned_credential_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    params: ProvisionedCredentialWrite,
-) -> AppResult<()> {
-    CredentialQueries::insert_provisioned_credential(
-        tx,
-        kms_db::repositories::ProvisionedCredentialInsert {
-            id: params.id,
-            service_id: params.service_id,
-            target_id: params.target_id,
-            encrypted_credentials: params.encrypted_credentials,
-            granted_role: params.granted_role,
-            kek_id: params.kek_id,
-            kek_version: params.kek_version,
-            expires_at: params.expires_at,
-            status: params.status,
-        },
-    )
-    .await
-    .map_err(|err| {
-        AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-    })?;
-
-    Ok(())
-}
-
-pub async fn update_provisioned_credential_status_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    id: Uuid,
-    status: &str,
-) -> AppResult<()> {
-    CredentialQueries::update_provisioned_credential_status(tx, id, status)
-        .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
-    Ok(())
-}
-
-pub async fn insert_audit_log_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    caller_service: &str,
-    target_service: &str,
-    action: &str,
-    credential_id: &Uuid,
-    timestamp: DateTime<Utc>,
-) -> AppResult<()> {
-    AuditQueries::append_tx(
-        tx,
-        AuditEvent {
-            id: Uuid::now_v7(),
-            caller_service: caller_service.to_string(),
-            target_service: target_service.to_string(),
-            action: action.to_string(),
-            algorithm: "db-credentials".to_string(),
-            status: "Success".to_string(),
-            reason: Some("agent credential provisioned".to_string()),
-            signature: None,
-            request_id: Some(credential_id.to_string()),
-            operation_id: Some(credential_id.to_string()),
-            target_id: Some(credential_id.to_string()),
-            metadata: Some("credential_provisioned".to_string()),
-            created_at: timestamp,
-        },
-    )
-    .await
-    .map_err(|err| {
-        AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-    })?;
-
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use kms_db::repositories::AuditQueries;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[derive(Default)]
+    struct CompensationRepository {
+        transitions: Mutex<Vec<&'static str>>,
+        fail_revoking_write: bool,
+        fail_failed_write: bool,
+    }
+
+    #[async_trait]
+    impl CredentialProvisioningRepository for CompensationRepository {
+        async fn fetch_target_resource(
+            &self,
+            _: &str,
+        ) -> AppResult<Option<crate::domain::credentials::TargetResourceRecord>> {
+            Ok(None)
+        }
+
+        async fn fetch_latest_kek(&self, _: &str) -> AppResult<Option<(Uuid, i32)>> {
+            Ok(None)
+        }
+
+        async fn find_latest_active(
+            &self,
+            _: &str,
+            _: Uuid,
+        ) -> AppResult<Option<ActiveCredentialRecord>> {
+            Ok(None)
+        }
+
+        async fn start_provisioning(
+            &self,
+            _: CredentialProvisioningRecord,
+            _: ProvisioningAuditRecord,
+        ) -> AppResult<StartProvisioningResult> {
+            unreachable!("not used by compensation tests")
+        }
+
+        async fn finalize_provisioning(
+            &self,
+            _: Uuid,
+            _: &str,
+            _: Uuid,
+            _: ProvisioningAuditRecord,
+        ) -> Result<(), ProvisioningFinalizeError> {
+            unreachable!("not used by compensation tests")
+        }
+
+        async fn mark_failed(&self, _: Uuid, _: ProvisioningAuditRecord) -> AppResult<()> {
+            self.transitions.lock().unwrap().push("FAILED");
+            if self.fail_failed_write {
+                return Err(AppError::database_error(
+                    "simulated failed-state write error",
+                ));
+            }
+            Ok(())
+        }
+
+        async fn mark_revoking(&self, _: Uuid, _: ProvisioningAuditRecord) -> AppResult<()> {
+            self.transitions.lock().unwrap().push("REVOKING");
+            if self.fail_revoking_write {
+                return Err(AppError::database_error(
+                    "simulated revoking-state write error",
+                ));
+            }
+            Ok(())
+        }
+    }
+
+    struct CompensationProvider {
+        revoke_succeeds: bool,
+        revoke_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl crate::infrastructure::providers::TargetResourceProvider for CompensationProvider {
+        async fn create_user(
+            &self,
+            _: &str,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+            _: i64,
+            _: Option<&[u8]>,
+        ) -> Result<crate::infrastructure::providers::GeneratedCredential, AppError> {
+            unreachable!("not used by compensation tests")
+        }
+
+        async fn revoke_user(&self, _: &str, _: &str) -> Result<(), AppError> {
+            self.revoke_calls.fetch_add(1, Ordering::SeqCst);
+            if self.revoke_succeeds {
+                Ok(())
+            } else {
+                Err(AppError::Internal(
+                    "simulated provider revoke failure".into(),
+                ))
+            }
+        }
+    }
+
+    fn compensation_input() -> IssueAgentCredentialInput {
+        IssueAgentCredentialInput {
+            caller_service: "caller-a".into(),
+            target_service: "target-a".into(),
+            target_type: "postgres".into(),
+            resource: "target-a".into(),
+            ttl_seconds: 120,
+        }
+    }
+
+    #[tokio::test]
+    async fn known_database_rollback_persists_revoking_before_compensation() {
+        let repository = CompensationRepository::default();
+        let provider = CompensationProvider {
+            revoke_succeeds: true,
+            revoke_calls: AtomicUsize::new(0),
+        };
+        let error = compensate_known_finalize_failure(
+            &repository,
+            &provider,
+            "admin connection",
+            "new-user",
+            &compensation_input(),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(error, AppError::Internal(_)));
+        assert_eq!(
+            *repository.transitions.lock().unwrap(),
+            ["REVOKING", "FAILED"]
+        );
+        assert_eq!(provider.revoke_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_provider_compensation_leaves_a_reconcilable_revoking_state() {
+        let repository = CompensationRepository::default();
+        let provider = CompensationProvider {
+            revoke_succeeds: false,
+            revoke_calls: AtomicUsize::new(0),
+        };
+        let error = compensate_known_finalize_failure(
+            &repository,
+            &provider,
+            "admin connection",
+            "new-user",
+            &compensation_input(),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(error, AppError::Internal(_)));
+        assert_eq!(*repository.transitions.lock().unwrap(), ["REVOKING"]);
+        assert_eq!(provider.revoke_calls.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn provisioning_status_transitions_are_explicit_and_safe() {
@@ -810,6 +857,25 @@ mod tests {
     fn target_type_aliases_match_only_the_same_database_kind() {
         assert!(target_type_matches("postgres", "postgresql"));
         assert!(!target_type_matches("redis", "postgresql"));
+        assert_eq!(normalize_provider_type(" PostgreSQL "), "postgres");
+        assert_eq!(normalize_provider_type(" Redis "), "redis");
+    }
+
+    #[test]
+    fn credential_ttl_is_positive_bounded_and_uses_checked_expiry() {
+        let created_at = Utc::now();
+        let (ttl, expiry) = credential_expiry(created_at, 60).unwrap();
+        assert_eq!(ttl, 60);
+        assert_eq!(expiry, created_at + chrono::Duration::seconds(60));
+
+        assert!(matches!(
+            credential_expiry(created_at, 0),
+            Err(AppError::ValidationError(_))
+        ));
+        assert!(matches!(
+            credential_expiry(created_at, u64::MAX),
+            Err(AppError::ValidationError(_))
+        ));
     }
 
     #[test]
