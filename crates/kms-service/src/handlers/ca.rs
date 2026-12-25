@@ -115,9 +115,6 @@ pub async fn post_ca_load(
 pub struct CaInitRequest {
     pub ca_tag: String,
     pub algorithm: Option<String>,
-    pub public_key_b64: String,
-    pub encrypted_private_key_b64: String,
-    pub certificate_pem: Option<String>,
     pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub metadata: Option<serde_json::Value>,
 }
@@ -127,44 +124,123 @@ pub async fn post_ca_init(
     AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<CaInitRequest>,
 ) -> Result<Json<serde_json::Value>, (axum::http::StatusCode, String)> {
-    use base64::Engine as _;
-    use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-
-    let public_key = BASE64_ENGINE.decode(&payload.public_key_b64).map_err(|e| {
-        (
-            axum::http::StatusCode::BAD_REQUEST,
-            format!("invalid base64 public key: {}", e),
-        )
-    })?;
-
-    let encrypted_private_key = BASE64_ENGINE
-        .decode(&payload.encrypted_private_key_b64)
-        .map_err(|e| {
-            (
-                axum::http::StatusCode::BAD_REQUEST,
-                format!("invalid base64 encrypted key: {}", e),
+    let operation_id = uuid::Uuid::now_v7();
+    let context = RequestContext {
+        operation_id: operation_id.to_string(),
+        nonce: None,
+        actor_id: caller.clone(),
+        ip: None,
+        user_agent: None,
+    };
+    if !authorize_control_action(
+        &state.settings.acl.compile(),
+        &caller,
+        &ControlAction::CaInitialize,
+    ) {
+        if state
+            .audit_service
+            .record_access_denied(
+                &context,
+                AuditAction::CaInitialize,
+                "Administrative ACL denied",
             )
-        })?;
+            .await
+            .is_err()
+        {
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            ));
+        }
+        return Err((axum::http::StatusCode::FORBIDDEN, "forbidden".into()));
+    }
 
     let algorithm = payload
         .algorithm
         .clone()
         .unwrap_or_else(|| "ECDSA_P256".to_string());
-    let cert_pem = payload.certificate_pem.clone().unwrap_or_default();
-    let serial = uuid::Uuid::new_v4().to_string();
-    let status = "INITIALIZING".to_string();
+    if algorithm != "ECDSA_P256" {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            "unsupported CA algorithm".into(),
+        ));
+    }
+    match kms_db::repositories::RootCaQueries::exists_by_tag(&state.db, &payload.ca_tag).await {
+        Ok(true) => {
+            return Err((
+                axum::http::StatusCode::CONFLICT,
+                "root CA already exists".into(),
+            ));
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::error!(?error, "CA existence check failed");
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            ));
+        }
+    }
+
+    let (encrypted_private_key, public_key, _master_key_version, generated_algorithm, certificate) =
+        match kms_core::hsm::client::generate_root_ca_via_hsm(
+            &state.settings.crypto.hsm_socket_path,
+            &algorithm,
+            None,
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::error!(?error, ca_tag = %payload.ca_tag, "vHSM CA generation failed");
+                let _ = state
+                    .audit_service
+                    .record_failure(
+                        &context,
+                        AuditAction::CaInitialize,
+                        "vHSM CA generation failed".into(),
+                    )
+                    .await;
+                return Err((
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                    "operation failed".into(),
+                ));
+            }
+        };
+    let certificate_pem = match certificate {
+        Some(certificate) => certificate,
+        None => {
+            let _ = state
+                .audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::CaInitialize,
+                    "vHSM did not return a CA certificate".into(),
+                )
+                .await;
+            return Err((
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation failed".into(),
+            ));
+        }
+    };
+    let serial = uuid::Uuid::now_v7().to_string();
+    let status = "ACTIVE".to_string();
+    let expires_at = payload
+        .expires_at
+        .or_else(|| Some(chrono::Utc::now() + chrono::Duration::days(365 * 20)));
 
     let input = InitRootCaInput {
         caller_service: caller,
-        operation_id: uuid::Uuid::now_v7(),
+        operation_id,
         ca_tag: payload.ca_tag.clone(),
-        algorithm,
-        public_key,
-        encrypted_private_key,
-        certificate_pem: cert_pem,
+        algorithm: generated_algorithm,
+        public_key: public_key.to_vec(),
+        encrypted_private_key: encrypted_private_key.to_vec(),
+        certificate_pem,
         serial,
         status,
-        expires_at: payload.expires_at,
+        expires_at,
         metadata: payload.metadata.clone(),
     };
 

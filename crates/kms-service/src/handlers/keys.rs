@@ -57,7 +57,6 @@ pub struct RotateKeyRequest {
     pub service_id: String,
     pub algorithm: KeyAlgorithm,
     pub reason: RotationReason,
-    pub actor_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,7 +195,6 @@ pub async fn rotate_key_handler(
         caller_service,
         algorithm: payload.algorithm,
         reason: payload.reason,
-        actor_id: payload.actor_id,
     };
 
     let entity = state

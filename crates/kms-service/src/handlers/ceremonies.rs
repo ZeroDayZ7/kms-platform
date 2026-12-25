@@ -3,43 +3,115 @@ use serde::{Deserialize, Serialize};
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
 
+use crate::config::acl::{CompiledAcl, ControlAction, authorize_control_action};
+use crate::domain::audit::models::{AuditAction, RequestContext};
+use crate::domain::crypto::KmsCryptoService;
+use crate::server::extractors::authenticated_service::AuthenticatedService;
 use crate::server::state::AppState;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
 use kms_core::audit::{self as core_audit, AuditHashVersion};
 use kms_db::repositories::{AuditInsert, AuditQueries};
 
+fn may_record_master_key_activation(
+    acl: &CompiledAcl,
+    caller: &crate::domain::keys::models::ServiceId,
+) -> bool {
+    authorize_control_action(acl, caller, &ControlAction::MasterKeyActivate)
+}
+
+async fn invalidate_key_cache_after_activation(state: &AppState, ceremony_id: Uuid) {
+    state.key_cache.clear();
+    if let Some(redis) = &state.redis_manager {
+        let event = format!("master-key-activated:{ceremony_id}");
+        if let Err(error) = redis.publish_key_cache_invalidation(&event).await {
+            tracing::warn!(?error, %ceremony_id, "Master Key activation was audited, but cache invalidation publication failed");
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct CeremonyRequest {
     pub operation: String,
     pub ceremony_id: Option<Uuid>,
-    // For CA init
-    pub ca_tag: Option<String>,
     pub algorithm: Option<String>,
-    pub public_key_b64: Option<String>,
-    pub encrypted_private_key_b64: Option<String>,
-    pub kek_id: Option<Uuid>,
-    pub kek_version: Option<i32>,
-    pub certificate_pem: Option<String>,
-    pub serial: Option<String>,
     pub status: Option<String>,
-    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
     pub metadata: Option<serde_json::Value>,
 }
 
 pub async fn register_ceremony_handler(
     State(state): State<AppState>,
+    AuthenticatedService(caller): AuthenticatedService,
     Json(payload): Json<CeremonyRequest>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    // Only generic ceremony handling belongs here. CA init is handled in handlers/ca.rs use case.
+    // This endpoint is only for the master-key activation record. It is not a
+    // general-purpose audit append API.
     let ceremony_id = payload.ceremony_id.unwrap_or_else(Uuid::now_v7);
-    let event_status = payload.status.as_deref().unwrap_or("RECORDED");
-    if !matches!(event_status, "RECORDED" | "SUCCESS" | "FAILURE") {
+    let context = RequestContext {
+        operation_id: ceremony_id.to_string(),
+        nonce: None,
+        actor_id: caller.clone(),
+        ip: None,
+        user_agent: None,
+    };
+    if !may_record_master_key_activation(&state.settings.acl.compile(), &caller) {
+        if state
+            .audit_service
+            .record_access_denied(
+                &context,
+                AuditAction::AdminOperationDenied,
+                "Administrative ACL denied",
+            )
+            .await
+            .is_err()
+        {
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "operation failed".into()));
+        }
+        return Err((StatusCode::FORBIDDEN, "forbidden".into()));
+    }
+    if payload.operation != "MasterKeyActivated" {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "unsupported ceremony operation".into(),
+        ));
+    }
+    if payload.status.as_deref().unwrap_or("SUCCESS") != "SUCCESS" {
         return Err((
             StatusCode::BAD_REQUEST,
             "invalid ceremony event status".into(),
         ));
     }
+    let declared_master_key_version = payload
+        .metadata
+        .as_ref()
+        .and_then(|metadata| metadata.get("key_version"))
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|version| i32::try_from(version).ok())
+        .filter(|version| *version > 0)
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                "invalid Master Key activation metadata".into(),
+            )
+        })?;
+    let active_master_key_version = state
+        .crypto_service
+        .current_master_key_version()
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Master Key state unavailable".into(),
+            )
+        })?;
+    if declared_master_key_version != active_master_key_version {
+        return Err((
+            StatusCode::CONFLICT,
+            "Master Key activation state mismatch".into(),
+        ));
+    }
+
+    let event_status = "SUCCESS";
     let manifest = serde_json::to_vec(&payload)
         .map_err(|e| (StatusCode::BAD_REQUEST, format!("invalid payload: {}", e)))?;
 
@@ -77,6 +149,7 @@ pub async fn register_ceremony_handler(
         tx.commit()
             .await
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("tx commit: {e}")))?;
+        invalidate_key_cache_after_activation(&state, ceremony_id).await;
         return Ok(Json(
             serde_json::json!({"ceremony_id": ceremony_id, "already_recorded": true}),
         ));
@@ -108,8 +181,8 @@ pub async fn register_ceremony_handler(
 
     let hash = core_audit::compute_audit_hash(&core_audit::AuditHashInput {
         id: &audit_id.to_string(),
-        caller_service: "kms-service",
-        target_service: "ceremony",
+        caller_service: &caller.0,
+        target_service: "keyring",
         action: &payload.operation,
         algorithm: algorithm_name,
         status: event_status,
@@ -125,8 +198,8 @@ pub async fn register_ceremony_handler(
 
     let audit_row = AuditInsert {
         id: audit_id,
-        caller_service: "kms-service".to_string(),
-        target_service: "ceremony".to_string(),
+        caller_service: caller.0.clone(),
+        target_service: "keyring".to_string(),
         action: payload.operation.clone(),
         algorithm: algorithm_name.to_string(),
         status: event_status.to_string(),
@@ -157,5 +230,46 @@ pub async fn register_ceremony_handler(
         )
     })?;
 
+    // The durable audit row is authoritative; Redis publication is only a fast
+    // notification and is repaired by cache reconciliation if it is lost.
+    invalidate_key_cache_after_activation(&state, ceremony_id).await;
+
     Ok(Json(serde_json::json!({"ceremony_id": ceremony_id})))
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    #[test]
+    fn master_key_activation_requires_its_dedicated_control_action() {
+        let caller = crate::domain::keys::models::ServiceId("service-a".into());
+        let hmac_only = CompiledAcl::default();
+        let other_admin_action = CompiledAcl {
+            actions: HashMap::from([(
+                caller.0.clone(),
+                [ControlAction::AuditRead]
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+            )]),
+            ..CompiledAcl::default()
+        };
+        let explicit_grant = CompiledAcl {
+            actions: HashMap::from([(
+                caller.0.clone(),
+                [ControlAction::MasterKeyActivate]
+                    .into_iter()
+                    .collect::<HashSet<_>>(),
+            )]),
+            ..CompiledAcl::default()
+        };
+
+        assert!(!may_record_master_key_activation(&hmac_only, &caller));
+        assert!(!may_record_master_key_activation(
+            &other_admin_action,
+            &caller
+        ));
+        assert!(may_record_master_key_activation(&explicit_grant, &caller));
+    }
 }

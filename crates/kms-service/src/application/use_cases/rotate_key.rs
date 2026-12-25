@@ -20,7 +20,6 @@ pub struct RotateKeyInput {
     pub algorithm: KeyAlgorithm,
     pub caller_service: ServiceId,
     pub reason: RotationReason,
-    pub actor_id: String,
 }
 
 pub struct RotateKeyUseCase<R, A>
@@ -179,7 +178,7 @@ where
                     "service_id": input.service_id.0,
                     "algorithm": input.algorithm,
                     "reason": format!("{:?}", input.reason),
-                    "actor_id": input.actor_id,
+                    "actor_id": input.caller_service.0,
                     "new_version": new_entity.version
                 })),
             )

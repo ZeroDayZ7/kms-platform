@@ -1,20 +1,18 @@
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-use kms_core::hsm::client::load_root_ca_via_hsm;
 
 pub async fn handle_ca_load(
-    socket_path: String,
+    _socket_path: String,
     ca_tag: String,
     encrypted_b64: Option<String>,
     service_url: Option<String>,
     service_id: Option<String>,
     secret: Option<String>,
 ) -> Result<()> {
-    // If encrypted_b64 is provided, perform a local load and notify the service with the blob.
+    // The service performs the vHSM operation only after authenticating and authorizing the caller.
     if let Some(b64) = encrypted_b64 {
         let encrypted = BASE64_ENGINE.decode(&b64)?;
-        load_root_ca_via_hsm(&socket_path, &ca_tag, &encrypted, None).await?;
 
         let manifest = serde_json::json!({
             "operation": "ca_load",

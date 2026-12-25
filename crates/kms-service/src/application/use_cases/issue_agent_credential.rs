@@ -91,15 +91,30 @@ pub fn build_resource_arn(target_type: &str, resource: &str) -> String {
     )
 }
 
+fn target_type_matches(requested: &str, stored: &str) -> bool {
+    let normalize = |value: &str| match value.trim().to_ascii_lowercase().as_str() {
+        "postgresql" => "postgres".to_string(),
+        other => other.to_string(),
+    };
+    normalize(requested) == normalize(stored)
+}
+
 pub fn validate_agent_credential_acl(
     policy: &crate::config::iam_json::IamCredentialPolicy,
     caller_service: &str,
+    target_service: &str,
     target_type: &str,
     resource: &str,
 ) -> AppResult<()> {
     let target_type_clean = target_type.trim().to_lowercase();
     let action = format!("kms:credentials:provision:{target_type_clean}");
-    let resource_arn = build_resource_arn(target_type, resource);
+    let target_service = target_service.trim();
+    let requested_resource = resource.trim();
+    let expected_arn = build_resource_arn(target_type, target_service);
+    if requested_resource != target_service && requested_resource != expected_arn {
+        return Err(AppError::Forbidden);
+    }
+    let resource_arn = build_resource_arn(target_type, target_service);
 
     if !policy.is_action_allowed(caller_service, &action, &resource_arn) {
         tracing::warn!(
@@ -119,6 +134,7 @@ impl IssueAgentCredentialUseCase {
         validate_agent_credential_acl(
             &state.iam_policy,
             &input.caller_service,
+            &input.target_service,
             &input.target_type,
             &input.resource,
         )
@@ -144,7 +160,7 @@ impl IssueAgentCredentialUseCase {
         Self::validate_acl(state, &input)?;
 
         // 2. Pobranie connection string admina dla docelowej bazy
-        let target_row: Option<(Uuid, Vec<u8>, Option<String>)> =
+        let target_row: Option<(Uuid, Vec<u8>, Option<String>, String)> =
             CredentialQueries::fetch_target_resource(&state.db, &input.target_service)
                 .await
                 .map_err(|err| {
@@ -154,15 +170,20 @@ impl IssueAgentCredentialUseCase {
                     )
                 })?;
 
-        let (target_id, conn_encrypted, db_default_role) = match target_row.as_ref() {
-            Some(v) => (v.0, v.1.clone(), v.2.clone()),
-            None => {
-                return Err(AppError::NotFound(format!(
-                    "Target resource not found: {}",
-                    input.target_service
-                )));
-            }
-        };
+        let (target_id, conn_encrypted, db_default_role, stored_target_type) =
+            match target_row.as_ref() {
+                Some(v) => (v.0, v.1.clone(), v.2.clone(), v.3.clone()),
+                None => {
+                    return Err(AppError::NotFound(format!(
+                        "Target resource not found: {}",
+                        input.target_service
+                    )));
+                }
+            };
+
+        if !target_type_matches(&input.target_type, &stored_target_type) {
+            return Err(AppError::Forbidden);
+        }
 
         tracing::debug!(
             operation = "fetch_target_resource",
@@ -706,13 +727,54 @@ mod tests {
             }],
         };
 
-        let valid_result =
-            validate_agent_credential_acl(&policy, "auth-service", "database", "auth_db");
+        let valid_result = validate_agent_credential_acl(
+            &policy,
+            "auth-service",
+            "auth_db",
+            "database",
+            "auth_db",
+        );
         assert!(valid_result.is_ok());
 
-        let unauthorized_result =
-            validate_agent_credential_acl(&policy, "auth-service", "database", "other_db");
+        let unauthorized_result = validate_agent_credential_acl(
+            &policy,
+            "auth-service",
+            "other_db",
+            "database",
+            "other_db",
+        );
         assert!(matches!(unauthorized_result, Err(AppError::Forbidden)));
+    }
+
+    #[test]
+    fn credential_acl_cannot_authorize_a_different_target_than_the_one_used() {
+        let policy = crate::config::iam_json::IamCredentialPolicy {
+            version: "test".to_string(),
+            statements: vec![crate::config::iam_json::IamStatement {
+                sid: "allow-db-auth".to_string(),
+                effect: "Allow".to_string(),
+                roles: vec!["auth-service".to_string()],
+                actions: vec!["kms:credentials:provision:database".to_string()],
+                resources: vec!["arn:kms:database:auth_db".to_string()],
+            }],
+        };
+
+        assert!(matches!(
+            validate_agent_credential_acl(
+                &policy,
+                "auth-service",
+                "other_db",
+                "database",
+                "auth_db",
+            ),
+            Err(AppError::Forbidden)
+        ));
+    }
+
+    #[test]
+    fn target_type_aliases_match_only_the_same_database_kind() {
+        assert!(target_type_matches("postgres", "postgresql"));
+        assert!(!target_type_matches("redis", "postgresql"));
     }
 
     #[test]

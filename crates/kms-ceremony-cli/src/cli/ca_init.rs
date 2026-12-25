@@ -1,63 +1,25 @@
 use anyhow::Result;
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-use chrono::{Duration, Utc};
-use kms_core::hsm::client::generate_root_ca_via_hsm;
 use serde::Serialize;
-use uuid::Uuid;
 
 // CLI is thin: no DB access. The service will perform DB transaction and locking.
 
 #[derive(Serialize)]
 struct CaInitManifest {
-    operation: &'static str,
     ca_tag: String,
-    algorithm: String,
-    public_key_b64: String,
-    encrypted_private_key_b64: String,
-    certificate_pem: String,
-    serial: String,
-    status: String,
-    expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    algorithm: &'static str,
 }
 
 pub async fn handle_ca_init(
-    socket_path: String,
+    _socket_path: String,
     ca_tag: String,
     service_url: Option<String>,
     service_id: Option<String>,
     secret: Option<String>,
 ) -> Result<()> {
-    // Call vHSM to generate the root CA keypair
-    let (encrypted_private_key, public_key, _master_key_version, algorithm, certificate_pem) =
-        generate_root_ca_via_hsm(&socket_path, "ECDSA_P256", None).await?;
-
-    let encrypted_private_key = encrypted_private_key.to_vec();
-    let public_key = public_key.to_vec();
-    let cert_pem =
-        certificate_pem.ok_or_else(|| anyhow::anyhow!("vHSM did not return certificate PEM"))?;
-    let serial = Uuid::new_v4().to_string();
-    let status = "ACTIVE".to_string();
-    let now = Utc::now();
-    let expires_at = Some(now + Duration::days(365 * 20));
-
     let manifest = CaInitManifest {
-        operation: "ca_init",
         ca_tag: ca_tag.clone(),
-        algorithm: algorithm.clone(),
-        public_key_b64: BASE64_ENGINE.encode(&public_key),
-        encrypted_private_key_b64: BASE64_ENGINE.encode(&encrypted_private_key),
-        certificate_pem: cert_pem.clone(),
-        serial: serial.clone(),
-        status: status.clone(),
-        expires_at,
+        algorithm: "ECDSA_P256",
     };
-
-    // For developer convenience: optionally print the encrypted blob only (Base64)
-    // so Makefile or scripts can capture it and pass to `ca-load` automatically.
-    if std::env::var("KMS_CLI__PRINT_BLOB").ok().as_deref() == Some("1") {
-        println!("{}", manifest.encrypted_private_key_b64);
-    }
 
     let cfg = crate::cli::hmac::CliConfig {
         service_id: service_id
@@ -88,6 +50,6 @@ pub async fn handle_ca_init(
         )
     }
 
-    println!("Root CA '{}' initialized (serial={}).", ca_tag, serial);
+    println!("Root CA '{}' initialization completed.", ca_tag);
     Ok(())
 }

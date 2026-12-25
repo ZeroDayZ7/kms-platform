@@ -11,6 +11,10 @@ use uuid::Uuid;
 use crate::domain::crypto::EncryptedPrivateKey;
 
 pub trait KeyRepository: Send + Sync {
+    fn get_authoritative_master_key_version(
+        &self,
+    ) -> impl std::future::Future<Output = AppResult<i32>> + Send;
+
     //#region save_key
     fn save_key(
         &self,

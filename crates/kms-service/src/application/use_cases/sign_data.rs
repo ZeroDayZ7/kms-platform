@@ -144,6 +144,20 @@ where
             return Err(AppError::Unauthorized);
         }
         let current_master_key_version = self.crypto_service.current_master_key_version().await?;
+        let authoritative_master_key_version =
+            self.key_repo.get_authoritative_master_key_version().await?;
+        if authoritative_master_key_version != current_master_key_version {
+            self.audit_service
+                .record_failure(
+                    ctx,
+                    AuditAction::SignData,
+                    "Master Key state is not synchronized".into(),
+                )
+                .await?;
+            return Err(AppError::Conflict(
+                "Keyring state is not synchronized".into(),
+            ));
+        }
 
         let mut private_key_bytes = if let Some(cached) = self.key_cache.with_key(
             &input.target_service,
@@ -171,6 +185,7 @@ where
                 .acl_policy
                 .should_preload_for(&input.target_service, input.algorithm)
                 && matches!(key.status, crate::domain::keys::models::KeyStatus::Active)
+                && key.encrypted_private_key.master_key_version == current_master_key_version
             {
                 self.key_cache.insert(
                     &input.target_service,

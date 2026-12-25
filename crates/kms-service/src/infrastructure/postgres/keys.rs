@@ -50,7 +50,41 @@ impl PgKeyRepository {
     }
 }
 
+fn parse_authoritative_master_key_version(metadata: &str) -> AppResult<i32> {
+    let value: serde_json::Value = serde_json::from_str(metadata)
+        .map_err(|_| AppError::Conflict("Authoritative Master Key state is invalid".into()))?;
+    value
+        .get("key_version")
+        .or_else(|| {
+            value
+                .get("metadata")
+                .and_then(|nested| nested.get("key_version"))
+        })
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|version| i32::try_from(version).ok())
+        .filter(|version| *version > 0)
+        .ok_or_else(|| AppError::Conflict("Authoritative Master Key state is invalid".into()))
+}
+
 impl KeyRepository for PgKeyRepository {
+    async fn get_authoritative_master_key_version(&self) -> AppResult<i32> {
+        let metadata: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT metadata FROM audit_logs WHERE action = 'MasterKeyActivated' AND status = 'SUCCESS' ORDER BY created_at DESC, id DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            AppError::database_error_with_source(
+                "Could not verify authoritative Master Key version",
+                error,
+            )
+        })?;
+        let metadata = metadata.ok_or_else(|| {
+            AppError::Conflict("Authoritative Master Key state is unavailable".into())
+        })?;
+        parse_authoritative_master_key_version(&metadata)
+    }
+
     async fn save_key(&self, key_pair: &KeyPairEntity) -> AppResult<()> {
         let status = format!("{:?}", key_pair.status)
             .replace("Deprecated { valid_until: ... }", "Deprecated");
@@ -483,4 +517,31 @@ fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
         created_at: row.created_at,
         expires_at: None,
     })
+}
+
+#[cfg(test)]
+mod master_key_audit_tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_and_ceremony_activation_metadata_shapes() {
+        assert_eq!(
+            parse_authoritative_master_key_version(r#"{"key_version":4}"#).unwrap(),
+            4
+        );
+        assert_eq!(
+            parse_authoritative_master_key_version(r#"{"metadata":{"key_version":5}}"#).unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_master_key_version() {
+        assert!(
+            parse_authoritative_master_key_version(r#"{"operation":"MasterKeyActivated"}"#)
+                .is_err()
+        );
+        assert!(parse_authoritative_master_key_version(r#"{"key_version":-1}"#).is_err());
+        assert!(parse_authoritative_master_key_version("not-json").is_err());
+    }
 }

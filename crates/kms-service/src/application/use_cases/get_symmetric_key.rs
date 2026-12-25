@@ -113,6 +113,20 @@ where
             }
         };
         let current_master_key_version = self.crypto_service.current_master_key_version().await?;
+        let authoritative_master_key_version =
+            self.key_repo.get_authoritative_master_key_version().await?;
+        if authoritative_master_key_version != current_master_key_version {
+            self.audit_service
+                .record_failure(
+                    ctx,
+                    AuditAction::GetSymmetricKey,
+                    "Master Key state is not synchronized".into(),
+                )
+                .await?;
+            return Err(AppError::Conflict(
+                "Keyring state is not synchronized".into(),
+            ));
+        }
 
         if let Some(cached_bytes) = self.key_cache.with_key(
             &input.target_service,
@@ -149,7 +163,9 @@ where
         let preload_enabled = self
             .acl_policy
             .should_preload_for(&input.target_service, input.algorithm);
-        if preload_enabled {
+        if preload_enabled
+            && key_entity.encrypted_private_key.master_key_version == current_master_key_version
+        {
             self.key_cache.insert(
                 &input.target_service,
                 input.algorithm,

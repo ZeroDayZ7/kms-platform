@@ -113,10 +113,7 @@ impl KeyCache {
         };
 
         if let Ok(mut guard) = self.entries.write() {
-            guard.insert(
-                key,
-                CachedKeyValue::new(version, master_key_version, value),
-            );
+            guard.insert(key, CachedKeyValue::new(version, master_key_version, value));
         }
     }
 
@@ -134,12 +131,14 @@ impl KeyCache {
         }
     }
 
-    pub fn remove_if_version_differs(
+    pub fn remove_if_not_current(
         &self,
         target_service: &ServiceId,
         algorithm: KeyAlgorithm,
         observed_version: u32,
-        authoritative_version: Option<u32>,
+        observed_master_key_version: i32,
+        authoritative_versions: Option<(u32, i32)>,
+        active_master_key_version: i32,
     ) {
         let key = KeyCacheKey {
             target_service: target_service.0.clone(),
@@ -148,7 +147,9 @@ impl KeyCache {
         if let Ok(mut guard) = self.entries.write()
             && let Some(cached) = guard.get(&key)
             && cached.version == observed_version
-            && Some(cached.version) != authoritative_version
+            && cached.master_key_version == observed_master_key_version
+            && (authoritative_versions != Some((cached.version, cached.master_key_version))
+                || cached.master_key_version != active_master_key_version)
             && let Some(mut value) = guard.remove(&key)
         {
             value.bytes.zeroize();
@@ -188,13 +189,13 @@ impl KeyCache {
         Vec::new()
     }
 
-    pub fn key_versions_snapshot(&self) -> Vec<(KeyCacheKey, u32)> {
+    pub fn key_versions_snapshot(&self) -> Vec<(KeyCacheKey, u32, i32)> {
         self.entries
             .read()
             .map(|guard| {
                 guard
                     .iter()
-                    .map(|(key, value)| (key.clone(), value.version))
+                    .map(|(key, value)| (key.clone(), value.version, value.master_key_version))
                     .collect()
             })
             .unwrap_or_default()
@@ -330,6 +331,7 @@ impl AppState {
         let _ = crate::workers::cache_cleanup::run_cache_cleanup(
             key_cache.clone(),
             key_repo.clone(),
+            crypto_service.clone(),
             pg_pool.clone(),
             settings.crypto.cache_cleanup_duration(),
             shutdown_token.clone(),
@@ -507,6 +509,10 @@ fn start_key_cache_invalidation_listener(
                 }
             }
 
+            // Pub/Sub does not retain messages. Treat every fresh subscription as a
+            // synchronization boundary and never assume it replayed missed invalidations.
+            key_cache.clear();
+
             // fred tracks subscriptions and restores them on reconnection.
             let _subscription_manager = subscriber.manage_subscriptions();
             let mut messages = subscriber.message_rx();
@@ -540,4 +546,66 @@ fn start_key_cache_invalidation_listener(
             }
         }
     });
+}
+
+#[cfg(test)]
+mod key_cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_hit_requires_exact_key_and_master_key_versions() {
+        let cache = KeyCache::new();
+        let service = ServiceId("signing-service".into());
+        cache.insert(&service, KeyAlgorithm::Ed25519, 4, 7, vec![1, 2, 3]);
+
+        assert_eq!(
+            cache.with_key(&service, KeyAlgorithm::Ed25519, 4, 7, |_, bytes| bytes
+                .to_vec()),
+            Some(vec![1, 2, 3])
+        );
+        assert!(
+            cache
+                .with_key(&service, KeyAlgorithm::Ed25519, 3, 7, |_, bytes| bytes
+                    .to_vec())
+                .is_none()
+        );
+        assert!(
+            cache
+                .with_key(&service, KeyAlgorithm::Ed25519, 4, 8, |_, bytes| bytes
+                    .to_vec())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_invalidation_removes_stale_master_key_generation() {
+        let cache = KeyCache::new();
+        let service = ServiceId("signing-service".into());
+        cache.insert(&service, KeyAlgorithm::Ed25519, 4, 7, vec![9, 8, 7]);
+
+        cache.remove_if_not_current(&service, KeyAlgorithm::Ed25519, 4, 7, Some((4, 7)), 8);
+
+        assert!(
+            cache
+                .with_key(&service, KeyAlgorithm::Ed25519, 4, 7, |_, bytes| bytes
+                    .to_vec())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_invalidation_removes_changed_database_key_version() {
+        let cache = KeyCache::new();
+        let service = ServiceId("signing-service".into());
+        cache.insert(&service, KeyAlgorithm::Ed25519, 4, 7, vec![9, 8, 7]);
+
+        cache.remove_if_not_current(&service, KeyAlgorithm::Ed25519, 4, 7, Some((5, 7)), 7);
+
+        assert!(
+            cache
+                .with_key(&service, KeyAlgorithm::Ed25519, 4, 7, |_, bytes| bytes
+                    .to_vec())
+                .is_none()
+        );
+    }
 }

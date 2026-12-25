@@ -49,7 +49,8 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
             )
             .is_none()
     );
-        assert!(cache
+    assert!(
+        cache
             .with_key(
                 &"svc".into(),
                 kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
@@ -57,7 +58,8 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
                 2,
                 |_version, _bytes| "pre-master-rotation-cache-must-not-be-used",
             )
-            .is_none());
+            .is_none()
+    );
 
     let second_instance_cache = KeyCache::new();
     second_instance_cache.insert(

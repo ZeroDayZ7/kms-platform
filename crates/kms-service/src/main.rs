@@ -149,10 +149,10 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
                 match UnixListener::bind(&socket_path) {
                     Ok(listener) => {
-                        // set permissive socket permissions so other containers/users can connect
+                        // Only the KMS app group (GID 10001) may invoke the SPIRE signing bridge.
                         if let Err(err) = std::fs::set_permissions(
                             &socket_path,
-                            std::fs::Permissions::from_mode(0o666),
+                            std::fs::Permissions::from_mode(0o660),
                         ) {
                             tracing::warn!(error = ?err, "Failed to set permissions on KMS socket {}", socket_path);
                         }
@@ -198,7 +198,6 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                 csr_pem: String,
                                                 ca_tag: String,
                                                 validity_days: u32,
-                                                caller_service: String,
                                             }
 
                                             #[derive(serde::Serialize)]
@@ -228,7 +227,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                             let usecase = kms_service::application::use_cases::sign_intermediate_ca::SignIntermediateCaUseCase::new(audit_service);
 
                                             let input = kms_service::application::use_cases::sign_intermediate_ca::SignIntermediateCaInput {
-                                                caller_service: kms_service::domain::keys::models::ServiceId(req.caller_service),
+                                                // The OS-protected UDS is dedicated to the SPIRE server. Never
+                                                // accept an ACL principal from the request payload.
+                                                caller_service: kms_service::domain::keys::models::ServiceId("spire".into()),
                                                 ca_tag: req.ca_tag.clone(),
                                                 csr_pem: req.csr_pem.clone(),
                                                 validity_days: req.validity_days,
@@ -357,7 +358,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                     batch_size,
                     // The local command uses a distinct system principal. It must be
                     // explicitly granted RewrapKeys in services_acl.toml.
-                    caller_service: ServiceId("kms-service".into()),
+                    // This local operator command is an explicit kms-cli principal,
+                    // separately granted RewrapKeys in services_acl.toml.
+                    caller_service: ServiceId("kms-cli".into()),
                     operation_id: uuid::Uuid::now_v7(),
                 },
             )
