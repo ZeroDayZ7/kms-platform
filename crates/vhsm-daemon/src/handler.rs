@@ -21,12 +21,17 @@ use crate::crypto;
 #[cfg(any(unix, test))]
 use crate::state::VhsmState;
 
+#[cfg(any(unix, test))]
 use base64::Engine as _;
+#[cfg(any(unix, test))]
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+#[cfg(any(unix, test))]
 use sha2::Digest;
+#[cfg(any(unix, test))]
 use x509_parser::prelude::FromDer;
 
 // --- Minimal helpers for PEM/DER and cert building without external x509 crates ---
+#[cfg(any(unix, test))]
 fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     match pem::parse(pem) {
         Ok(block) => Ok(block.contents().to_vec()),
@@ -34,6 +39,7 @@ fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn build_root_ca_certificate_pem(
     _ca_tag: &str,
     common_name: &str,
@@ -78,6 +84,7 @@ fn build_root_ca_certificate_pem(
 // Deprecated: heuristic extraction removed. Use x509-parser to parse CSRs.
 // extract_spki_from_csr was removed to avoid fragile byte-scanning heuristics.
 
+#[cfg(any(unix, test))]
 fn build_and_sign_certificate(
     _ca_sk_bytes: &[u8],
     _csr_der_or_spki: &[u8],
@@ -298,6 +305,7 @@ type ReconstructedKeyring = (
     std::collections::BTreeMap<u32, PendingMasterKey>,
 );
 
+#[cfg(any(unix, test))]
 fn reconstruct_manifest_keyring(
     manifest: &KeyringManifest,
     versions: &[MasterKeyShares],
@@ -639,7 +647,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             guard.active_key_version = manifest.active_version.unwrap_or(0);
             guard.initialized = false;
             guard.keyring_manifest = Some(manifest);
-            guard.cancel_unseal_timer();
             HsmResponse::MasterKeyInitialized
         }
 
@@ -996,7 +1003,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             guard.active_key_version = prepared.active_key_version;
             guard.initialized = false;
             guard.keyring_manifest = Some(prepared.manifest);
-            guard.cancel_unseal_timer();
             HsmResponse::MasterKeyInitialized
         }
 
@@ -1634,6 +1640,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
 
             // Construct SigningKey from raw scalar bytes kept in memory (Zeroizing)
             use p256::ecdsa::SigningKey;
+            use p256::ecdsa::signature::DigestSigner;
             use sha2::Sha256;
 
             let sk_vec: &Vec<u8> = sk_bytes.as_ref();

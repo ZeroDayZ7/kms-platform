@@ -14,11 +14,13 @@ use kms_core::crypto::sss::{SecretShare, combine_shares, split_shares};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(any(unix, test))]
-#[allow(dead_code, clippy::type_complexity)]
-pub fn generate_and_split_master_key(
+pub(crate) type GeneratedMasterKey = (Zeroizing<Vec<u8>>, Vec<(u8, String)>);
+
+#[cfg(any(unix, test))]
+pub(crate) fn generate_and_split_master_key(
     total: u8,
     threshold: u8,
-) -> Result<(Zeroizing<Vec<u8>>, Vec<(u8, String)>), String> {
+) -> Result<GeneratedMasterKey, String> {
     let master_key = kms_core::crypto::keys::generate_master_key();
     let raw_bytes = Zeroizing::new(master_key.as_bytes().to_vec());
 
@@ -29,7 +31,6 @@ pub fn generate_and_split_master_key(
 }
 
 #[cfg(any(unix, test))]
-#[allow(dead_code)]
 pub fn reconstruct_master_key(shares: &[(u8, String)]) -> Result<Zeroizing<Vec<u8>>, String> {
     if shares.is_empty() {
         return Err("At least one share is required".to_string());
@@ -67,7 +68,6 @@ pub fn reconstruct_master_key(shares: &[(u8, String)]) -> Result<Zeroizing<Vec<u
 }
 
 #[cfg(any(unix, test))]
-#[allow(dead_code)]
 pub fn encrypt_bytes(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, String> {
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
@@ -207,26 +207,6 @@ pub fn version_from_envelope(payload: &[u8]) -> Result<u32, String> {
         return Err("Invalid ciphertext key identifier length".to_string());
     }
     Ok(version)
-}
-
-#[cfg(any(unix, test))]
-#[allow(dead_code)]
-pub fn decrypt_bytes(key: &[u8], payload: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    if payload.len() < 12 {
-        return Err("Ciphertext payload too short".to_string());
-    }
-
-    let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|err| format!("Failed to initialize AES-GCM: {err}"))?;
-
-    let (nonce_bytes, raw_ciphertext) = payload.split_at(12);
-    let nonce = Nonce::from_slice(nonce_bytes);
-
-    let plaintext = cipher
-        .decrypt(nonce, raw_ciphertext)
-        .map_err(|err| format!("Decryption failed: {err}"))?;
-
-    Ok(Zeroizing::new(plaintext))
 }
 
 #[cfg(test)]
