@@ -8,20 +8,22 @@ mod master_key;
 mod keyring;
 
 #[cfg(any(unix, test))]
+mod ca;
+
+#[cfg(any(unix, test))]
+mod crypto_ops;
+
+#[cfg(any(unix, test))]
 use tokio::sync::RwLock;
 
 #[cfg(any(unix, test))]
 use crate::state::PendingMasterKey;
 #[cfg(any(unix, test))]
-use kms_core::crypto::envelope::{
-    CiphertextContext, ENVELOPE_FORMAT_NAME, EncryptionPurpose, EnvelopeMetadata,
-};
+use kms_core::crypto::envelope::ENVELOPE_FORMAT_NAME;
 #[cfg(any(unix, test))]
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 #[cfg(any(unix, test))]
 use kms_core::keyring_manifest::KeyringManifest;
-#[cfg(any(unix, test))]
-use zeroize::Zeroizing;
 
 #[cfg(any(unix, test))]
 use crate::crypto;
@@ -355,10 +357,8 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
 
     match request {
         HsmRequest::Ping => HsmResponse::Pong,
-
         HsmRequest::Status => {
             let guard = state.read().await;
-
             HsmResponse::StatusInfo {
                 initialized: guard.initialized,
                 keyring_loaded: guard.master_key.is_some(),
@@ -366,714 +366,58 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
                 pending_key_versions: guard.pending_master_keys.keys().copied().collect(),
             }
         }
-
         HsmRequest::GenerateCeremony {
             threshold,
             total_shares,
-        } => master_key::generate_ceremony(state.clone(), threshold, total_shares).await,
-
+        } => master_key::generate_ceremony(state, threshold, total_shares).await,
         HsmRequest::LoadMasterKeyring { manifest, versions } => {
-            master_key::load_keyring(state.clone(), manifest, versions).await
+            master_key::load_keyring(state, manifest, versions).await
         }
-
         HsmRequest::VerifyPendingMasterKeyShares {
             ceremony_id,
             shares,
-        } => master_key::verify_pending_shares(state.clone(), ceremony_id, shares).await,
-
+        } => master_key::verify_pending_shares(state, ceremony_id, shares).await,
         HsmRequest::AuthenticateKeyringManifest {
             manifest,
             signer_key_version,
-        } => master_key::authenticate_manifest(state.clone(), manifest, signer_key_version).await,
-
+        } => master_key::authenticate_manifest(state, manifest, signer_key_version).await,
         HsmRequest::CommitPendingMasterKeyManifest { manifest } => {
-            master_key::commit_pending_manifest(state.clone(), manifest).await
+            master_key::commit_pending_manifest(state, manifest).await
         }
-
         HsmRequest::CancelUncommittedPendingMasterKey {
             version,
             ceremony_id,
-        } => master_key::cancel_uncommitted_pending(state.clone(), version, ceremony_id).await,
-
+        } => master_key::cancel_uncommitted_pending(state, version, ceremony_id).await,
         HsmRequest::GenerateMasterKeyVersion {
             threshold,
             total_shares,
-        } => master_key::generate_master_key_version(state.clone(), threshold, total_shares).await,
-
+        } => master_key::generate_master_key_version(state, threshold, total_shares).await,
         HsmRequest::ActivateMasterKeyVersion { manifest, versions } => {
-            master_key::prepare_activation(state.clone(), manifest, versions).await
+            master_key::prepare_activation(state, manifest, versions).await
         }
-
         HsmRequest::FinalizeMasterKeyActivation { manifest } => {
-            master_key::finalize_activation(state.clone(), manifest).await
+            master_key::finalize_activation(state, manifest).await
         }
-
         HsmRequest::CancelPreparedMasterKeyActivation { ceremony_id } => {
-            master_key::cancel_prepared_activation(state.clone(), ceremony_id).await
+            master_key::cancel_prepared_activation(state, ceremony_id).await
         }
-
         HsmRequest::VerifyCurrentKeyringManifest { manifest } => {
-            master_key::verify_current_manifest(state.clone(), manifest).await
+            master_key::verify_current_manifest(state, manifest).await
         }
-
         HsmRequest::AuthorizeKeyringOperations { manifest } => {
-            master_key::authorize_operations(state.clone(), manifest).await
+            master_key::authorize_operations(state, manifest).await
         }
-
-        HsmRequest::GenerateKek { algorithm } => {
-            let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
-                Some(key) => key,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-
-            let root_key_version = guard.active_key_version;
-            let algorithm_name = algorithm.trim();
-            if !matches!(algorithm_name, "AES256GCM") {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Unsupported KEK algorithm. Only AES256GCM is supported.".to_string(),
-                };
-            }
-
-            let mut kek = Zeroizing::new([0u8; 32]);
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(kek.as_mut());
-
-            let kek_version = 1u32;
-            let metadata = EnvelopeMetadata::new(
-                "master_key",
-                root_key_version,
-                CiphertextContext::new(EncryptionPurpose::WrappedKek, format!("kek:{kek_version}")),
-            );
-            let wrapped_kek = match crypto::encrypt_key(root_key.as_ref(), &metadata, kek.as_ref())
-            {
-                Ok(value) => value,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
-
-            HsmResponse::KekGenerated {
-                wrapped_kek,
-                kek_version,
-                root_key_version,
-                algorithm: algorithm_name.to_string(),
-            }
-        }
-
-        HsmRequest::GenerateDataKey {
-            wrapped_kek,
-            kek_version,
-            algorithm,
-        } => {
-            let guard = state.read().await;
-            let wrapped_kek_metadata = match crypto::inspect_key_envelope(&wrapped_kek) {
-                Ok(metadata) => metadata,
-                Err(message) => return HsmResponse::Error { code: 422, message },
-            };
-            if wrapped_kek_metadata.key_id != "master_key"
-                || wrapped_kek_metadata.context
-                    != CiphertextContext::new(EncryptionPurpose::WrappedKek, "kek:1")
-            {
-                return HsmResponse::Error {
-                    code: 422,
-                    message: "Ciphertext is not a wrapped KEK envelope".into(),
-                };
-            }
-            let root_key = match guard.master_key_for_version(wrapped_kek_metadata.key_version) {
-                Some(key) => key,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-
-            let root_key_version = wrapped_kek_metadata.key_version;
-            let expected_kek_version = 1u32;
-            if let Some(requested_version) = kek_version
-                && requested_version != expected_kek_version
-            {
-                return HsmResponse::Error {
-                    code: 409,
-                    message: format!(
-                        "Requested KEK version {requested_version} does not match active KEK version {expected_kek_version}"
-                    ),
-                };
-            }
-
-            if !matches!(algorithm.trim(), "AES256GCM") {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Unsupported DEK algorithm. Only AES256GCM is supported.".to_string(),
-                };
-            }
-
-            let kek =
-                match crypto::decrypt_key(root_key.as_ref(), &wrapped_kek_metadata, &wrapped_kek) {
-                    Ok(value) => value,
-                    Err(msg) => {
-                        return HsmResponse::Error {
-                            code: 500,
-                            message: format!("Failed to unwrap KEK: {msg}"),
-                        };
-                    }
-                };
-
-            let mut dek = Zeroizing::new([0u8; 32]);
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(dek.as_mut());
-
-            let dek_metadata = EnvelopeMetadata::new(
-                format!("kek:{expected_kek_version}"),
-                expected_kek_version,
-                CiphertextContext::new(EncryptionPurpose::WrappedDek, "generated-data-key"),
-            );
-            let wrapped_dek = match crypto::encrypt_key(kek.as_ref(), &dek_metadata, dek.as_ref()) {
-                Ok(value) => value,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
-
-            // Boundary conversion: the serialized HSM protocol returns Vec<u8> for response payloads;
-            // the secret material itself remains protected by Zeroizing until this point.
-            HsmResponse::DataKeyGenerated {
-                plaintext_dek: dek.as_ref().to_vec(),
-                wrapped_dek,
-                kek_version: expected_kek_version,
-                root_key_version,
-            }
-        }
-
-        HsmRequest::GenerateRandomBytes { length } => {
-            if length == 0 || length > 4096 {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Invalid random bytes length".to_string(),
-                };
-            }
-
-            let mut random_bytes = vec![0u8; length];
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(&mut random_bytes);
-
-            HsmResponse::RandomBytesGenerated { random_bytes }
-        }
-
-        HsmRequest::InitRootCa {
-            ca_tag,
-            common_name,
-            validity_days,
-            algorithm,
-        } => {
-            if algorithm.trim() != "ECDSA_P256" {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Unsupported algorithm for InitRootCa".to_string(),
-                };
-            }
-
-            let cert_material =
-                match build_root_ca_certificate_pem(&ca_tag, &common_name, validity_days) {
-                    Ok(material) => material,
-                    Err(msg) => {
-                        return HsmResponse::Error {
-                            code: 500,
-                            message: msg,
-                        };
-                    }
-                };
-            let (cert_private_bytes, cert_public_key, cert_pem) = cert_material;
-            let cert_private_vec = Zeroizing::new(cert_private_bytes);
-
-            let guard2 = state.read().await;
-            let Some(root_key) = guard2.master_key.as_ref() else {
-                return HsmResponse::Error {
-                    code: 403,
-                    message: "vHSM is locked. Master key must be initialized first.".to_string(),
-                };
-            };
-            let version = guard2.active_key_version;
-
-            let metadata = EnvelopeMetadata::new(
-                "master_key",
-                version,
-                CiphertextContext::new(EncryptionPurpose::RootCaPrivateKey, format!("ca:{ca_tag}")),
-            );
-            let encrypted_private_key = match crypto::encrypt_key(
-                root_key.as_ref(),
-                &metadata,
-                cert_private_vec.as_ref(),
-            ) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
-
-            HsmResponse::RootCaKeyGenerated {
-                encrypted_private_key,
-                public_key: cert_public_key,
-                master_key_version: version,
-                algorithm: algorithm.clone(),
-                certificate_pem: Some(cert_pem),
-            }
-        }
-
-        HsmRequest::LoadRootCa {
-            ca_tag,
-            encrypted_private_key,
-        } => {
-            // Ensure unsealed
-            let metadata = match crypto::inspect_key_envelope(&encrypted_private_key) {
-                Ok(metadata) => metadata,
-                Err(message) => return HsmResponse::Error { code: 422, message },
-            };
-            if metadata.key_id != "master_key"
-                || metadata.context
-                    != CiphertextContext::new(
-                        EncryptionPurpose::RootCaPrivateKey,
-                        format!("ca:{ca_tag}"),
-                    )
-            {
-                return HsmResponse::Error {
-                    code: 422,
-                    message:
-                        "Ciphertext is not a wrapped Root CA private-key envelope for this CA tag"
-                            .into(),
-                };
-            }
-            let guard = state.read().await;
-            let root_key = match guard.master_key_for_version(metadata.key_version) {
-                Some(key) => key,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-
-            // Decrypt the encrypted_private_key into RAM (Zeroizing)
-            let decrypted =
-                match crypto::decrypt_key(root_key.as_ref(), &metadata, &encrypted_private_key) {
-                    Ok(z) => z,
-                    Err(msg) => {
-                        return HsmResponse::Error {
-                            code: 422,
-                            message: format!("Failed to decrypt provided CA blob: {}", msg),
-                        };
-                    }
-                };
-
-            // Store loaded key in state.active_ca_keys
-            drop(guard);
-            let mut guard_w = state.write().await;
-            guard_w
-                .active_ca_keys
-                .insert(ca_tag.clone(), Zeroizing::new(decrypted.to_vec()));
-
-            HsmResponse::MasterKeyInitialized
-        }
-
-        HsmRequest::SignIntermediateCa {
-            ca_tag,
-            csr_pem,
-            validity_days,
-        } => {
-            // Ensure CA is loaded
-            let guard = state.read().await;
-            let key_opt = guard.active_ca_keys.get(&ca_tag).cloned();
-            drop(guard);
-
-            let sk_bytes = match key_opt {
-                Some(z) => z,
-                None => {
-                    return HsmResponse::Error {
-                        code: 404,
-                        message: format!("CA with tag '{}' not loaded", ca_tag),
-                    };
-                }
-            };
-
-            // Parse CSR PEM/DER using x509-parser and verify signature
-            let csr_der = match parse_pem_to_der(&csr_pem) {
-                Ok(d) => d,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 400,
-                        message: msg,
-                    };
-                }
-            };
-
-            // Use x509-parser to parse CSR and verify signature, then build & sign intermediate
-            match x509_parser::certification_request::X509CertificationRequest::from_der(&csr_der) {
-                Ok((_, csr)) => {
-                    // Verify CSR signature (requires x509-parser 'verify' feature)
-                    if let Err(_e) = csr.verify_signature() {
-                        return HsmResponse::Error {
-                            code: 422,
-                            message: "CSR signature verification failed".to_string(),
-                        };
-                    }
-
-                    // Pass full CSR DER to builder which will extract subject and SPKI
-                    let cert_pem = match build_and_sign_certificate(
-                        &sk_bytes,
-                        &csr_der,
-                        validity_days,
-                        true,
-                    ) {
-                        Ok(pem) => pem,
-                        Err(msg) => {
-                            return HsmResponse::Error {
-                                code: 500,
-                                message: msg,
-                            };
-                        }
-                    };
-
-                    HsmResponse::SignedIntermediate {
-                        certificate_pem: cert_pem,
-                    }
-                }
-                Err(_e) => HsmResponse::Error {
-                    code: 400,
-                    message: "Failed to parse CSR as PKCS#10".to_string(),
-                },
-            }
-        }
-
-        HsmRequest::GenerateCredential { password_length } => {
-            let (root_key, key_version) = {
-                let guard = state.read().await;
-                let key = match guard.master_key.as_ref() {
-                    Some(k) => k.clone(), // Klonujemy referencję/zawartość Zeroizing (lub trzymamy klucz)
-                    None => {
-                        return HsmResponse::Error {
-                            code: 403,
-                            message: "vHSM is locked. Master key must be initialized first."
-                                .to_string(),
-                        };
-                    }
-                };
-                (key, guard.active_key_version)
-            };
-
-            if password_length == 0 || password_length > 1024 {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Invalid password length".to_string(),
-                };
-            }
-
-            // Generate credential_id (non-secret, unpredictable)
-            let mut id_bytes = [0u8; 16];
-            use rand::RngCore;
-            rand::rngs::OsRng.fill_bytes(&mut id_bytes);
-            let credential_id = hex::encode(id_bytes);
-
-            // Generate password bytes securely and keep in Zeroizing
-            let mut password_bytes = Zeroizing::new(vec![0u8; password_length]);
-            rand::rngs::OsRng.fill_bytes(password_bytes.as_mut());
-
-            // Encrypt (wrap) the raw password bytes with the root key
-            let metadata = EnvelopeMetadata::new(
-                "master_key",
-                key_version,
-                CiphertextContext::new(
-                    EncryptionPurpose::CredentialPassword,
-                    format!("credential:{credential_id}"),
-                ),
-            );
-            let wrapped =
-                match crypto::encrypt_key(root_key.as_ref(), &metadata, password_bytes.as_ref()) {
-                    Ok(v) => v,
-                    Err(msg) => {
-                        // ensure zeroize of password happens automatically
-                        return HsmResponse::Error {
-                            code: 500,
-                            message: msg,
-                        };
-                    }
-                };
-
-            // Convert password to a safe string representation (base64) for transport
-            let password_b64 = BASE64_STANDARD.encode(&password_bytes[..]);
-
-            HsmResponse::CredentialGenerated {
-                credential_id,
-                password: password_b64,
-                wrapped_password: wrapped,
-                key_version,
-            }
-        }
-
-        HsmRequest::Encrypt {
-            key_id,
-            key_version,
-            context,
-            plaintext,
-        } => {
-            if key_id != "master_key" {
-                return HsmResponse::Error {
-                    code: 404,
-                    message: format!("Unknown key id: {key_id}"),
-                };
-            }
-
-            let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
-                Some(k) => k,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-
-            if let Some(req_ver) = key_version
-                && req_ver != guard.active_key_version
-            {
-                return HsmResponse::Error {
-                    code: 409,
-                    message: format!(
-                        "Requested key version {req_ver} does not match active key version {}",
-                        guard.active_key_version
-                    ),
-                };
-            }
-
-            let version = guard.active_key_version;
-            let metadata = EnvelopeMetadata::new(key_id, guard.active_key_version, context);
-            let res = crypto::encrypt_key(root_key.as_ref(), &metadata, plaintext.as_ref());
-
-            match res {
-                Ok(ciphertext) => HsmResponse::Encrypted {
-                    ciphertext,
-                    key_version: version,
-                },
-                Err(msg) => HsmResponse::Error {
-                    code: 500,
-                    message: msg,
-                },
-            }
-        }
-
-        HsmRequest::GenerateRootCaKey { algorithm } => {
-            let guard = state.read().await;
-            let root_key = match guard.master_key.as_ref() {
-                Some(key) => key,
-                None => {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first."
-                            .to_string(),
-                    };
-                }
-            };
-
-            let alg = algorithm.trim().to_string();
-
-            if alg != "ECDSA_P256" {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: format!("Unsupported algorithm: {}", alg),
-                };
-            }
-
-            let cert_material = match build_root_ca_certificate_pem("root", "kms-root-ca", 365 * 20)
-            {
-                Ok(material) => material,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
-            let (cert_private_bytes, cert_public_key, cert_pem) = cert_material;
-            let cert_private_vec = Zeroizing::new(cert_private_bytes);
-
-            let metadata = EnvelopeMetadata::new(
-                "master_key",
-                guard.active_key_version,
-                CiphertextContext::new(EncryptionPurpose::RootCaPrivateKey, "ca:root"),
-            );
-            let wrapped = match crypto::encrypt_key(
-                root_key.as_ref(),
-                &metadata,
-                cert_private_vec.as_ref(),
-            ) {
-                Ok(v) => v,
-                Err(msg) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: msg,
-                    };
-                }
-            };
-
-            let version = guard.active_key_version;
-
-            HsmResponse::RootCaKeyGenerated {
-                encrypted_private_key: wrapped,
-                public_key: cert_public_key,
-                master_key_version: version,
-                algorithm: alg,
-                certificate_pem: Some(cert_pem),
-            }
-        }
-
-        HsmRequest::Decrypt {
-            key_id,
-            key_version,
-            context,
-            ciphertext,
-        } => {
-            if key_id != "master_key" {
-                return HsmResponse::Error {
-                    code: 404,
-                    message: format!("Unknown key id: {key_id}"),
-                };
-            }
-
-            let metadata = match crypto::inspect_key_envelope(&ciphertext) {
-                Ok(metadata) => metadata,
-                Err(message) => return HsmResponse::Error { code: 422, message },
-            };
-            if metadata.key_id != key_id || metadata.context != context {
-                return HsmResponse::Error {
-                    code: 422,
-                    message: "Ciphertext envelope purpose or binding does not match the request"
-                        .into(),
-                };
-            }
-            let version = metadata.key_version;
-            if key_version.is_some_and(|requested| requested != version) {
-                return HsmResponse::Error {
-                    code: 409,
-                    message: "Requested master key version does not match ciphertext envelope"
-                        .to_string(),
-                };
-            }
-
-            let guard = state.read().await;
-            let Some(root_key) = guard.master_key_for_version(version) else {
-                return HsmResponse::Error {
-                    code: 404,
-                    message: format!("Master key version {version} is not loaded"),
-                };
-            };
-            let res = crypto::decrypt_key(root_key.as_ref(), &metadata, &ciphertext);
-
-            match res {
-                Ok(plaintext) => {
-                    // Boundary conversion: protocol response needs Vec<u8> for JSON serialization,
-                    // while secret material remains protected by Zeroizing inside vHSM until here.
-                    HsmResponse::Decrypted {
-                        plaintext: plaintext.to_vec(),
-                        key_version: version,
-                    }
-                }
-                Err(msg) => HsmResponse::Error {
-                    code: 500,
-                    message: msg,
-                },
-            }
-        }
-
-        HsmRequest::SignWithCaKey {
-            ca_tag,
-            algorithm,
-            tbs,
-        } => {
-            // Ensure CA is loaded in RAM
-            let guard = state.read().await;
-            let key_opt = guard.active_ca_keys.get(&ca_tag).cloned();
-            drop(guard);
-
-            let sk_bytes = match key_opt {
-                Some(z) => z,
-                None => {
-                    return HsmResponse::Error {
-                        code: 404,
-                        message: format!("CA with tag '{}' not loaded", ca_tag),
-                    };
-                }
-            };
-
-            // Only support ECDSA P-256 + SHA-256 for now
-            if !matches!(
-                algorithm.as_str(),
-                "ECDSA_P256" | "ECDSA_P256_SHA256" | "ECDSA_P256-SHA256"
-            ) {
-                return HsmResponse::Error {
-                    code: 400,
-                    message: "Unsupported signing algorithm".to_string(),
-                };
-            }
-
-            // Construct SigningKey from raw scalar bytes kept in memory (Zeroizing)
-            use p256::ecdsa::SigningKey;
-            use p256::ecdsa::signature::DigestSigner;
-            use sha2::Sha256;
-
-            let sk_vec: &Vec<u8> = sk_bytes.as_ref();
-            let sk_arr: [u8; 32] = match sk_vec.as_slice().try_into() {
-                Ok(a) => a,
-                Err(_) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: "Invalid CA private key length".to_string(),
-                    };
-                }
-            };
-
-            let signing_key = match SigningKey::from_bytes(&sk_arr) {
-                Ok(k) => k,
-                Err(_) => {
-                    return HsmResponse::Error {
-                        code: 500,
-                        message: "Failed to construct signing key".to_string(),
-                    };
-                }
-            };
-
-            // Sign the TBS using SHA-256 digest (sign_digest performs the correct pre-hash signing)
-            let mut hasher = Sha256::new();
-            hasher.update(&tbs);
-            let signature = signing_key.sign_digest(hasher);
-
-            // Convert signature to ASN.1 DER (r,s) sequence bytes
-            let der_sig = signature.to_der().as_bytes().to_vec();
-
-            // Clear any temporary sensitive material by dropping Zeroizing guard when out of scope
-            HsmResponse::Signature { signature: der_sig }
-        }
+        request @ (HsmRequest::GenerateKek { .. }
+        | HsmRequest::GenerateDataKey { .. }
+        | HsmRequest::GenerateRandomBytes { .. }
+        | HsmRequest::GenerateCredential { .. }
+        | HsmRequest::Encrypt { .. }
+        | HsmRequest::Decrypt { .. }) => crypto_ops::dispatch(request, state).await,
+        request @ (HsmRequest::InitRootCa { .. }
+        | HsmRequest::LoadRootCa { .. }
+        | HsmRequest::SignIntermediateCa { .. }
+        | HsmRequest::GenerateRootCaKey { .. }
+        | HsmRequest::SignWithCaKey { .. }) => ca::dispatch(request, state).await,
     }
 }
 
@@ -1720,6 +1064,38 @@ mod tests {
         assert_eq!(guard.active_key_version, old_shares.version);
         assert_eq!(guard.keyring_manifest.as_ref(), Some(&manifest));
         assert!(guard.pending_master_keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn loading_keyring_cannot_replace_a_prepared_activation() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        let (activation_manifest, _, shares) =
+            run_ceremony(state.clone(), None, Vec::new(), false).await;
+        {
+            let mut guard = state.write().await;
+            guard.prepared_keyring = Some(crate::state::PreparedMasterKeyring {
+                active_key_version: activation_manifest.active_version.unwrap(),
+                active_key: Zeroizing::new(vec![9u8; 32]),
+                retired_keys: Default::default(),
+                pending_keys: Default::default(),
+                manifest: activation_manifest.clone(),
+            });
+            guard.initialized = false;
+        }
+        let prior_manifest = state.read().await.keyring_manifest.clone();
+
+        let response = handle_request(
+            HsmRequest::LoadMasterKeyring {
+                manifest: activation_manifest,
+                versions: shares,
+            },
+            state.clone(),
+        )
+        .await;
+        assert!(matches!(response, HsmResponse::Error { code: 409, .. }));
+        let guard = state.read().await;
+        assert!(guard.prepared_keyring.is_some());
+        assert_eq!(guard.keyring_manifest, prior_manifest);
     }
 
     #[tokio::test]

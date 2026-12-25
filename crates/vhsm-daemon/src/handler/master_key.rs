@@ -69,10 +69,10 @@ pub(super) async fn load_keyring(
         Err(message) => return HsmResponse::Error { code: 422, message },
     };
     let mut guard = state.write().await;
-    if guard.initialized {
+    if guard.initialized || guard.prepared_keyring.is_some() {
         return HsmResponse::Error {
             code: 409,
-            message: "vHSM keyring is already initialized".to_string(),
+            message: "vHSM keyring is initialized or a keyring activation is prepared".to_string(),
         };
     }
     guard.master_key = active.map(|(_, key)| key);

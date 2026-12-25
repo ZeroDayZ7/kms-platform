@@ -183,7 +183,9 @@ pub(super) fn validate_manifest_transition(
             }
         }
         Some(current) => {
-            if next.keyring_id != current.keyring_id || next.generation != current.generation + 1 {
+            if next.keyring_id != current.keyring_id
+                || current.generation.checked_add(1) != Some(next.generation)
+            {
                 return Err("Keyring identity or manifest generation is invalid".into());
             }
             let is_activation = signed_entry.key_status == MasterKeyStatus::Active;
@@ -238,4 +240,56 @@ pub(super) fn validate_manifest_transition(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kms_core::keyring_manifest::MasterKeyVersionMetadata;
+
+    #[test]
+    fn manifest_generation_overflow_is_rejected_without_wrapping() {
+        let ceremony_id = uuid::Uuid::now_v7();
+        let keyring_id = uuid::Uuid::now_v7();
+        let entry = MasterKeyVersionMetadata {
+            key_version: 1,
+            algorithm_id: "AES-256-GCM".into(),
+            key_purpose: "master_key".into(),
+            key_status: MasterKeyStatus::Pending,
+            parameters: BTreeMap::from([
+                ("key_bits".into(), "256".into()),
+                ("nonce_bits".into(), "96".into()),
+                ("tag_bits".into(), "128".into()),
+            ]),
+            ceremony_id,
+            threshold: 2,
+            total_shares: 3,
+            wrapped_key_format: ENVELOPE_FORMAT_NAME.into(),
+        };
+        let current = KeyringManifest {
+            format_version: 1,
+            keyring_id,
+            generation: u64::MAX,
+            active_version: None,
+            versions: Vec::new(),
+            integrity: None,
+        };
+        let next = KeyringManifest {
+            generation: 0,
+            versions: vec![entry],
+            ..current.clone()
+        };
+        let pending = BTreeMap::from([(
+            1,
+            PendingMasterKey {
+                key: Zeroizing::new(vec![1; 32]),
+                ceremony_id,
+                threshold: 2,
+                total_shares: 3,
+                verified: true,
+            },
+        )]);
+
+        assert!(validate_manifest_transition(Some(&current), &next, 1, &pending).is_err());
+    }
 }
