@@ -1,4 +1,5 @@
 // crates/kms-service/src/hsm/client.rs
+use kms_core::crypto::envelope::CiphertextContext;
 use kms_core::hsm::client::{
     decrypt_via_hsm as core_decrypt, encrypt_via_hsm as core_encrypt,
     load_root_ca_via_hsm as core_load_root_ca, send_hsm_request as core_send,
@@ -22,24 +23,40 @@ pub async fn encrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     plaintext: &[u8],
     timeout: Option<Duration>,
 ) -> AppResult<Vec<u8>> {
-    core_encrypt(socket_path, key_id, key_version, plaintext, timeout)
-        .await
-        .map_err(Into::into)
+    core_encrypt(
+        socket_path,
+        key_id,
+        key_version,
+        context,
+        plaintext,
+        timeout,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn decrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     ciphertext: &[u8],
     timeout: Option<Duration>,
 ) -> AppResult<Vec<u8>> {
-    core_decrypt(socket_path, key_id, key_version, ciphertext, timeout)
-        .await
-        .map_err(Into::into)
+    core_decrypt(
+        socket_path,
+        key_id,
+        key_version,
+        context,
+        ciphertext,
+        timeout,
+    )
+    .await
+    .map_err(Into::into)
 }
 
 pub async fn load_root_ca(

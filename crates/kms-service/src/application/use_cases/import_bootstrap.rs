@@ -4,6 +4,7 @@ use crate::domain::keys::models::{CredentialId, ServiceId, TargetId};
 use crate::errors::{AppError, AppResult};
 use crate::server::state::AppState;
 use chrono::Utc;
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use kms_db::repositories::{AuditQueries, BootstrapQueries};
 use kms_db::{Postgres, Transaction};
 use serde::{Deserialize, Serialize};
@@ -152,7 +153,13 @@ pub async fn import_bootstrap(
         let url_zero = Zeroizing::new(url_bytes);
         let encrypted = state
             .crypto_service
-            .encrypt_private_key(url_zero.as_ref())
+            .encrypt(
+                url_zero.as_ref(),
+                CiphertextContext::new(
+                    EncryptionPurpose::ConnectionString,
+                    format!("target-resource:{record_id}"),
+                ),
+            )
             .await
             .map_err(|e| {
                 error!(error = %e, record_id = %record_id, "Błąd crypto podczas szyfrowania connection_url");
@@ -268,7 +275,16 @@ pub async fn import_bootstrap(
         debug!(record_id = %record_id, payload_bytes_len = payload_zero.len(), "Szyfrowanie payloadu poświadczeń");
         let encrypted = state
             .crypto_service
-            .encrypt_private_key(payload_zero.as_ref())
+            .encrypt(
+                payload_zero.as_ref(),
+                CiphertextContext::new(
+                    EncryptionPurpose::DatabaseCredential,
+                    format!(
+                        "credential:{record_id}:service:{}:target:{}",
+                        rec.service_id.0, rec.target_db
+                    ),
+                ),
+            )
             .await
             .map_err(|e| {
                 error!(error = %e, service_id = %rec.service_id, "Błąd podczas szyfrowania poświadczeń");
@@ -277,15 +293,6 @@ pub async fn import_bootstrap(
                     e,
                 )
             })?;
-
-        if encrypted.ciphertext.len() < 12 {
-            error!(
-                len = encrypted.ciphertext.len(),
-                "Zaszyfrowany payload jest za krótki (wymagane min. 12 bajtów)"
-            );
-            let _ = tx.rollback().await;
-            return Err(AppError::crypto_error("Encrypted payload too short"));
-        }
 
         debug!(record_id = %record_id, ciphertext_len = encrypted.ciphertext.len(), "Zapisywanie credential do DB");
         let inserted = BootstrapQueries::insert_db_credential(
@@ -323,45 +330,9 @@ pub async fn import_bootstrap(
     let action = "bootstrap:import";
 
     debug!(audit_id = %audit_id, "Pobieranie poprzedniego hasha z audit logu");
-    AuditQueries::lock_audit_chain_tx(&mut tx)
-        .await
-        .map_err(|err| {
-            error!(error = %err, "Błąd SQL podczas blokowania łańcucha audytu");
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
-    let prev_hash_row: Option<String> =
-        AuditQueries::latest_hash_tx(&mut tx).await.map_err(|err| {
-            error!(error = %err, "Błąd SQL podczas pobierania latest_hash_tx");
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-    let prev_hash = prev_hash_row.as_deref().unwrap_or("");
-    debug!(prev_hash = %prev_hash, "Wyznaczono bazowy prev_hash dla audytu");
-
-    let hash = kms_core::audit::compute_audit_hash(&kms_core::audit::AuditHashInput {
-        id: &audit_id.to_string(),
-        caller_service: &caller_service,
-        target_service: "bootstrap",
-        action,
-        algorithm: "bootstrap-import",
-        status: "Success",
-        reason: Some(&format!(
-            "imported {} total records (resources + credentials)",
-            resources_imported + credentials_imported
-        )),
-        prev_hash,
-        timestamp: &now,
-        request_id: None,
-        operation_id: None,
-        target_id: None,
-        metadata: Some("bootstrap_import_v2"),
-        hash_version: kms_core::audit::AuditHashVersion::CURRENT,
-    });
-    debug!(audit_id = %audit_id, computed_hash = %hash, "Obliczono hash audytowy");
-
-    AuditQueries::insert_tx(
+    AuditQueries::append_tx(
         &mut tx,
-        kms_db::repositories::AuditInsert {
+        kms_db::repositories::AuditEvent {
             id: audit_id,
             caller_service: caller_service.clone(),
             target_service: "bootstrap".to_string(),
@@ -372,9 +343,7 @@ pub async fn import_bootstrap(
                 "imported {} total records (resources + credentials)",
                 resources_imported + credentials_imported
             )),
-            prev_hash: prev_hash.to_string(),
-            hash,
-            signature: Some(Vec::<u8>::new()),
+            signature: None,
             request_id: None,
             operation_id: None,
             target_id: None,

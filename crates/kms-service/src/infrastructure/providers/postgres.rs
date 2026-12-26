@@ -76,8 +76,12 @@ impl TargetResourceProvider for PostgresTargetProvider {
             safe_username, safe_password, expiry
         );
 
+        let mut transaction = pool
+            .begin()
+            .await
+            .map_err(|error| postgres_ddl_error("create_user", username, error))?;
         sqlx::query(&create_sql)
-            .execute(&pool)
+            .execute(&mut *transaction)
             .await
             .map_err(|e| postgres_ddl_error("create_user", username, e))?;
 
@@ -85,10 +89,14 @@ impl TargetResourceProvider for PostgresTargetProvider {
             let safe_role = quote_sql_identifier(role.trim());
             let grant_sql = format!("GRANT {} TO {};", safe_role, safe_username);
             sqlx::query(&grant_sql)
-                .execute(&pool)
+                .execute(&mut *transaction)
                 .await
                 .map_err(|e| postgres_ddl_error("grant_role", username, e))?;
         }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| postgres_ddl_error("create_user", username, error))?;
 
         tracing::info!(
             target: "infra::db",

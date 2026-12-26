@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail};
 use zeroize::{Zeroize, Zeroizing};
 
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use kms_core::hsm::client::send_hsm_request;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
 
@@ -8,6 +9,7 @@ pub async fn handle_encrypt(socket_path: String, plaintext: String) -> Result<()
     let request = HsmRequest::Encrypt {
         key_id: "master_key".to_string(),
         key_version: None,
+        context: CiphertextContext::new(EncryptionPurpose::ApplicationData, "cli-interactive"),
         plaintext: plaintext.into_bytes(),
     };
 
@@ -32,6 +34,7 @@ pub async fn handle_decrypt(socket_path: String, ciphertext_hex: String) -> Resu
     let request = HsmRequest::Decrypt {
         key_id: "master_key".to_string(),
         key_version: None,
+        context: CiphertextContext::new(EncryptionPurpose::ApplicationData, "cli-interactive"),
         ciphertext,
     };
 

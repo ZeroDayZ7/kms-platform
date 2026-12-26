@@ -5,25 +5,22 @@ edition = "2024"
 default-run = "vhsm-daemon"
 
 [dependencies]
-# Unique dependencies for this crate
-aes-gcm = "0.10.3"
-base64 = "0.23.1"
-hex = "0.4"
-rand = "0.8"
-sha2 = "0.10"
-p256 = { version = "0.11", features = ["pem"] }
-rcgen = { version = "0.9" }
-x509-parser = { version = "0.14", features = ["verify"] }
-pem = "3.0"
-chrono = "0.4"
-yasna = { version = "0.5", features = ["time"] }
-time = "0.3"
-
-# Shared dependencies inherited from the workspace
+base64 = { workspace = true }
+hex = { workspace = true }
 kms-core = { workspace = true }
+p256 = { workspace = true }
+pem = { workspace = true }
+rand = { workspace = true }
+rcgen = { workspace = true }
 serde_json = { workspace = true }
-tokio = { workspace = true, features = ["full"] }
+sha2 = { workspace = true }
+subtle = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true }
 tracing = { workspace = true }
+uuid = { workspace = true }
 tracing-subscriber = { workspace = true }
-zeroize = { workspace = true, features = ["zeroize_derive"] }
+zeroize = { workspace = true }
+x509-parser = { workspace = true }
+yasna = { workspace = true }
 

@@ -17,7 +17,7 @@ pub async fn handle_verify_audit(
     limit: Option<usize>,
     full: bool,
 ) -> Result<()> {
-    let cfg = resolve_cli_config(service_url)?;
+    let cfg = resolve_cli_config(service_url, None, None)?;
 
     let mut url = Url::parse(&cfg.service_url).context("Invalid service URL")?;
     url.set_path("/api/v1/audit/verify");

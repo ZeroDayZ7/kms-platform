@@ -3,9 +3,12 @@ use clap::Parser;
 use kms_ceremony_cli::cli::args::{CliArgs, Commands};
 use kms_ceremony_cli::cli::ca_init::handle_ca_init;
 use kms_ceremony_cli::cli::ca_load::handle_ca_load;
-use kms_ceremony_cli::cli::ceremony::handle_interactive_ceremony;
+use kms_ceremony_cli::cli::ceremony::{
+    handle_activate_master_key, handle_interactive_ceremony, handle_rotate_master_key,
+};
 use kms_ceremony_cli::cli::crypto_ops::{handle_decrypt, handle_encrypt};
 use kms_ceremony_cli::cli::import_bootstrap::handle_import_bootstrap;
+use kms_ceremony_cli::cli::status::handle_status;
 use kms_ceremony_cli::cli::unseal::handle_unseal_hsm;
 use kms_ceremony_cli::cli::verify_audit::handle_verify_audit;
 
@@ -23,6 +26,22 @@ async fn main() -> Result<()> {
             handle_interactive_ceremony(socket_path, shares, threshold, output_dir).await?;
         }
 
+        Commands::RotateMasterKey {
+            socket_path,
+            shares,
+            threshold,
+            output_dir,
+        } => {
+            handle_rotate_master_key(socket_path, shares, threshold, output_dir).await?;
+        }
+
+        Commands::ActivateMasterKey {
+            socket_path,
+            shares_dir,
+        } => {
+            handle_activate_master_key(socket_path, shares_dir).await?;
+        }
+
         Commands::Unseal {
             socket_path,
             threshold,
@@ -30,6 +49,14 @@ async fn main() -> Result<()> {
             share_files,
         } => {
             handle_unseal_hsm(socket_path, threshold, shares_dir, share_files).await?;
+        }
+
+        Commands::Status {
+            socket_path,
+            shares_dir,
+            require_kms_startable,
+        } => {
+            handle_status(socket_path, shares_dir, require_kms_startable).await?;
         }
 
         Commands::Encrypt {

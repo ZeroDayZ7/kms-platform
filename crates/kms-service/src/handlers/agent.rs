@@ -132,62 +132,23 @@ pub async fn issue_batch_credentials_handler(
         })
         .collect();
 
-    IssueAgentCredentialUseCase::validate_batch_acl(&state, &batch_inputs)?;
-
+    let outputs = IssueAgentCredentialUseCase::execute_batch(&state, batch_inputs).await?;
     let mut credentials = HashMap::new();
-
-    for item in payload.credentials {
-        let resolved_target_service = item
-            .target_service
-            .clone()
-            .unwrap_or_else(|| item.resource.clone());
-
+    for (item, output) in payload.credentials.into_iter().zip(outputs) {
         tracing::info!(
             name = %item.name,
-            target_service = %resolved_target_service,
-            target_type = %item.r#type,
-            resource = %item.resource,
-            "[KMS 2.3] Uruchamianie wykonania pojedynczego elementu batch"
+            credential_id = %output.credential_id,
+            "[KMS 2.4] Sukces - wygenerowano poświadczenie"
         );
-
-        let input = IssueAgentCredentialInput {
-            caller_service: caller_service.clone(),
-            target_service: resolved_target_service.clone(),
-            target_type: item.r#type.clone(),
-            resource: item.resource.clone(),
-            ttl_seconds: payload.ttl_seconds,
-        };
-
-        let output_result = IssueAgentCredentialUseCase::execute(&state, input).await;
-
-        match output_result {
-            Ok(output) => {
-                tracing::info!(
-                    name = %item.name,
-                    credential_id = %output.credential_id,
-                    "[KMS 2.4] Sukces - wygenerowano poświadczenie"
-                );
-                credentials.insert(
-                    item.name.clone(),
-                    AgentIssueCredentialsResponse {
-                        credential_id: output.credential_id,
-                        username: output.username,
-                        password: output.password,
-                        expires_at: output.expires_at.to_rfc3339(),
-                    },
-                );
-            }
-            Err(e) => {
-                tracing::error!(
-                    error = %e,
-                    name = %item.name,
-                    target_service = %resolved_target_service,
-                    resource = %item.resource,
-                    "[KMS 2.ERROR] Błąd podczas pobierania/generowania poświadczeń"
-                );
-                return Err(e);
-            }
-        }
+        credentials.insert(
+            item.name,
+            AgentIssueCredentialsResponse {
+                credential_id: output.credential_id,
+                username: output.username,
+                password: output.password,
+                expires_at: output.expires_at.to_rfc3339(),
+            },
+        );
     }
 
     Ok(Json(AgentIssueCredentialsBatchResponse { credentials }))

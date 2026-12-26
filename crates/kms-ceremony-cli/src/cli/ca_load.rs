@@ -1,20 +1,18 @@
 use anyhow::Result;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_ENGINE;
-use kms_core::hsm::client::load_root_ca_via_hsm;
 
 pub async fn handle_ca_load(
-    socket_path: String,
+    _socket_path: String,
     ca_tag: String,
     encrypted_b64: Option<String>,
     service_url: Option<String>,
     service_id: Option<String>,
     secret: Option<String>,
 ) -> Result<()> {
-    // If encrypted_b64 is provided, perform a local load and notify the service with the blob.
+    // The service performs the vHSM operation only after authenticating and authorizing the caller.
     if let Some(b64) = encrypted_b64 {
         let encrypted = BASE64_ENGINE.decode(&b64)?;
-        load_root_ca_via_hsm(&socket_path, &ca_tag, &encrypted, None).await?;
 
         let manifest = serde_json::json!({
             "operation": "ca_load",
@@ -22,17 +20,11 @@ pub async fn handle_ca_load(
             "encrypted_private_key_b64": BASE64_ENGINE.encode(&encrypted),
         });
 
-        let cfg = crate::cli::hmac::CliConfig {
-            service_id: service_id
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_ID").ok())
-                .unwrap_or_else(|| "kms-cli".to_string()),
-            secret: secret
-                .or_else(|| std::env::var("KMS_CLI__SECRET").ok())
-                .expect("KMS_CLI__SECRET required for authenticated calls"),
-            service_url: service_url
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_URL").ok())
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
-        };
+        let cfg = crate::cli::hmac::resolve_cli_config(
+            service_url.clone(),
+            service_id.clone(),
+            secret.clone(),
+        )?;
 
         let client = reqwest::Client::new();
         let path = "/api/v1/ca/load";
@@ -55,17 +47,7 @@ pub async fn handle_ca_load(
         }
     } else {
         // No blob provided: ask KMS service to fetch blob from DB and load it into vHSM.
-        let cfg = crate::cli::hmac::CliConfig {
-            service_id: service_id
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_ID").ok())
-                .unwrap_or_else(|| "kms-cli".to_string()),
-            secret: secret
-                .or_else(|| std::env::var("KMS_CLI__SECRET").ok())
-                .expect("KMS_CLI__SECRET required for authenticated calls"),
-            service_url: service_url
-                .or_else(|| std::env::var("KMS_CLI__SERVICE_URL").ok())
-                .unwrap_or_else(|| "http://127.0.0.1:8080".to_string()),
-        };
+        let cfg = crate::cli::hmac::resolve_cli_config(service_url, service_id, secret)?;
 
         let client = reqwest::Client::new();
         let path = "/api/v1/ca/load";

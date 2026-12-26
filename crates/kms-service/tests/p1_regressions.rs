@@ -19,6 +19,7 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
         &"svc".into(),
         kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
         7,
+        1,
         vec![9, 8, 7],
     );
 
@@ -26,6 +27,8 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
         .with_key(
             &"svc".into(),
             kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+            7,
+            1,
             |version, bytes| {
                 assert_eq!(version, 7);
                 assert_eq!(bytes, &[9, 8, 7]);
@@ -35,6 +38,49 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
         .expect("key should be available");
 
     assert_eq!(value, vec![9, 8, 7]);
+    assert!(
+        cache
+            .with_key(
+                &"svc".into(),
+                kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+                8,
+                1,
+                |_version, _bytes| "stale-version-must-not-be-used",
+            )
+            .is_none()
+    );
+    assert!(
+        cache
+            .with_key(
+                &"svc".into(),
+                kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+                7,
+                2,
+                |_version, _bytes| "pre-master-rotation-cache-must-not-be-used",
+            )
+            .is_none()
+    );
+
+    let second_instance_cache = KeyCache::new();
+    second_instance_cache.insert(
+        &"svc".into(),
+        kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+        7,
+        1,
+        vec![9, 8, 7],
+    );
+    second_instance_cache.invalidate_all();
+    assert!(
+        second_instance_cache
+            .with_key(
+                &"svc".into(),
+                kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+                7,
+                1,
+                |_version, _bytes| "invalidated",
+            )
+            .is_none()
+    );
 
     cache.remove(
         &"svc".into(),
@@ -45,6 +91,8 @@ fn key_cache_uses_borrowed_view_and_invalidates_on_remove() {
             .with_key(
                 &"svc".into(),
                 kms_service::domain::keys::models::KeyAlgorithm::Ed25519,
+                7,
+                1,
                 |_version, _bytes| "still-there",
             )
             .is_none()

@@ -6,18 +6,24 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+pub const AUDIT_CHAIN_GENESIS_HASH: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AuditHashVersion {
     #[serde(rename = "v1")]
     V1,
+    #[serde(rename = "v2")]
+    V2,
 }
 
 impl AuditHashVersion {
-    pub const CURRENT: Self = Self::V1;
+    pub const CURRENT: Self = Self::V2;
 
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::V1 => "v1",
+            Self::V2 => "v2",
         }
     }
 }
@@ -44,6 +50,7 @@ impl FromStr for AuditHashVersion {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
             "v1" => Ok(Self::V1),
+            "v2" => Ok(Self::V2),
             _ => Err(AuditHashVersionError(s.to_string())),
         }
     }
@@ -65,6 +72,7 @@ pub struct AuditHashInput<'a> {
     pub target_id: Option<&'a str>,
     pub metadata: Option<&'a str>,
     pub hash_version: AuditHashVersion,
+    pub sequence: Option<i64>,
 }
 
 pub fn compute_audit_hash(input: &AuditHashInput<'_>) -> String {
@@ -74,10 +82,14 @@ pub fn compute_audit_hash(input: &AuditHashInput<'_>) -> String {
 fn compute_hash_for_version(version: AuditHashVersion, input: &AuditHashInput<'_>) -> String {
     let mut record = BTreeMap::new();
 
-    if version != AuditHashVersion::CURRENT {
+    if version == AuditHashVersion::V2 {
         record.insert(
             "hash_version".to_string(),
             Value::String(version.as_str().to_string()),
+        );
+        record.insert(
+            "sequence".to_string(),
+            Value::Number(input.sequence.unwrap_or_default().into()),
         );
     }
 
@@ -141,6 +153,9 @@ fn compute_hash_for_version(version: AuditHashVersion, input: &AuditHashInput<'_
     record.insert(
         "metadata".to_string(),
         match input.metadata {
+            Some(value) if version == AuditHashVersion::V2 => {
+                serde_json::from_str(value).unwrap_or_else(|_| Value::String(value.to_string()))
+            }
             Some(value) => Value::String(value.to_string()),
             None => Value::Null,
         },
@@ -162,9 +177,11 @@ mod tests {
 
     #[test]
     fn audit_hash_version_contract() {
-        assert_eq!(AuditHashVersion::CURRENT, AuditHashVersion::V1);
+        assert_eq!(AuditHashVersion::CURRENT, AuditHashVersion::V2);
         assert_eq!(AuditHashVersion::V1.as_str(), "v1");
+        assert_eq!(AuditHashVersion::V2.as_str(), "v2");
         assert_eq!("v1".parse::<AuditHashVersion>(), Ok(AuditHashVersion::V1));
+        assert_eq!("v2".parse::<AuditHashVersion>(), Ok(AuditHashVersion::V2));
         assert!("v999".parse::<AuditHashVersion>().is_err());
     }
 
@@ -189,12 +206,52 @@ mod tests {
             target_id: Some("target-99"),
             metadata: Some("metadata-value"),
             hash_version: AuditHashVersion::V1,
+            sequence: None,
         };
 
         let actual = compute_audit_hash(&input);
         assert_eq!(
             actual,
             "0ef537c991c7e85445832d107ca545e8dddc0196c8ac84eba3d3134db845c471"
+        );
+    }
+
+    #[test]
+    fn v2_metadata_hash_is_independent_of_json_whitespace_and_object_key_order() {
+        let timestamp = chrono::DateTime::parse_from_rfc3339("2026-12-25T00:00:00Z")
+            .expect("fixed timestamp parses")
+            .with_timezone(&chrono::Utc);
+        let make_hash = |metadata: &str, sequence| {
+            compute_audit_hash(&AuditHashInput {
+                id: "event-1",
+                caller_service: "service-a",
+                target_service: "key-1",
+                action: "KeyRotated",
+                algorithm: "Ed25519",
+                status: "SUCCESS",
+                reason: None,
+                prev_hash: "0000000000000000000000000000000000000000000000000000000000000000",
+                timestamp: &timestamp,
+                request_id: None,
+                operation_id: Some("operation-1"),
+                target_id: Some("key-1"),
+                metadata: Some(metadata),
+                hash_version: AuditHashVersion::V2,
+                sequence: Some(sequence),
+            })
+        };
+
+        assert_eq!(
+            make_hash(r#"{"b":2,"a":1}"#, 1),
+            make_hash("{ \"a\": 1, \"b\": 2 }", 1)
+        );
+        assert_ne!(
+            make_hash(r#"{"a":1,"b":2}"#, 1),
+            make_hash(r#"{"a":1,"b":2}"#, 2)
+        );
+        assert_ne!(
+            make_hash(r#"{"a":1,"b":2}"#, 1),
+            make_hash(r#"{"a":1,"b":3}"#, 1)
         );
     }
 }

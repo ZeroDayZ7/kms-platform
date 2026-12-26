@@ -18,7 +18,6 @@ pub enum Commands {
     /// Interaktywna ceremonia generowania klucza głównego bezpośrednio w pamięci vHSM
     Interactive {
         #[arg(
-            short,
             long,
             help = "Ścieżka do gniazda Unix vHSM",
             env = "CRYPTO__HSM_SOCKET_PATH",
@@ -49,6 +48,35 @@ pub enum Commands {
             help = "Katalog wyjściowy na pliki udziałów"
         )]
         output_dir: PathBuf,
+    },
+
+    /// Generate and verify the next master-key version as Pending (does not activate it)
+    RotateMasterKey {
+        #[arg(
+            long,
+            env = "CRYPTO__HSM_SOCKET_PATH",
+            default_value = "/run/vhsm/vhsm.sock"
+        )]
+        socket_path: String,
+        #[arg(short = 's', long, default_value_t = 5)]
+        shares: u8,
+        #[arg(short = 't', long, default_value_t = 3)]
+        threshold: u8,
+        #[arg(short = 'o', long, default_value = "./out")]
+        output_dir: PathBuf,
+    },
+
+    /// Explicitly activate a previously generated, persisted, and verified Pending version
+    ActivateMasterKey {
+        #[arg(
+            short,
+            long,
+            env = "CRYPTO__HSM_SOCKET_PATH",
+            default_value = "/run/vhsm/vhsm.sock"
+        )]
+        socket_path: String,
+        #[arg(long = "shares-dir", default_value = "./out/shares")]
+        shares_dir: PathBuf,
     },
 
     /// Odblokowuje (Unseal) HSM, wczytując udziały z katalogu lub wprowadzając je interaktywnie
@@ -83,6 +111,22 @@ pub enum Commands {
         share_files: Vec<PathBuf>,
     },
 
+    /// Read-only vHSM, signed-manifest, and persisted-share readiness check.
+    Status {
+        #[arg(
+            short,
+            long,
+            env = "CRYPTO__HSM_SOCKET_PATH",
+            default_value = "/run/vhsm/vhsm.sock"
+        )]
+        socket_path: String,
+        #[arg(long = "shares-dir", default_value = "./out/shares")]
+        shares_dir: PathBuf,
+        /// Return non-zero unless an Active keyring is restored and ready for KMS authorization.
+        #[arg(long)]
+        require_kms_startable: bool,
+    },
+
     /// Szyfruje podany tekst za pomocą klucza HSM
     Encrypt {
         #[arg(
@@ -97,7 +141,7 @@ pub enum Commands {
         plaintext: String,
     },
 
-    /// Odszyfrowuje szyfrogram (zawierający 12-bajtowy nonce na początku)
+    /// Odszyfrowuje uwierzytelniony szyfrogram VKMS
     Decrypt {
         #[arg(
             short,
@@ -107,7 +151,7 @@ pub enum Commands {
         )]
         socket_path: String,
 
-        #[arg(short, long, help = "Szyfrogram w formacie HEX (Nonce + Ciphertext)")]
+        #[arg(short, long, help = "Szyfrogram VKMS w formacie HEX")]
         ciphertext_hex: String,
     },
 
@@ -172,7 +216,7 @@ pub enum Commands {
         #[arg(
             short,
             long,
-            help = "Base URL of kms-service (e.g. http://localhost:8081)",
+            help = "Base URL of kms-service (e.g. http://127.0.0.1:8080)",
             env = "KMS_SERVICE_URL"
         )]
         service_url: Option<String>,

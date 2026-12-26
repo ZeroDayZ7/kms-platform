@@ -1,202 +1,159 @@
 use anyhow::{Context, Result, bail};
-use dialoguer::Password;
-use std::collections::HashSet;
-use std::io::{IsTerminal, stdin};
 use std::path::PathBuf;
-use tokio::io::AsyncReadExt;
-use zeroize::Zeroizing;
+use tokio::fs;
 
-use kms_core::crypto::aes::decrypt_bytes_with_password;
-use kms_core::hsm::client::send_hsm_request;
-use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use kms_core::hsm::{
+    client::send_hsm_request,
+    protocol::{HsmRequest, HsmResponse},
+};
 
-use crate::storage::files::{ShareFileRecord, load_share_directory};
+use crate::{
+    cli::ceremony::recover_all_manifest_shares,
+    storage::files::{
+        ShareFileRecord, load_keyring_manifest, load_share_directory, validate_share_record,
+    },
+};
 
 pub async fn handle_unseal_hsm(
     socket_path: String,
-    threshold: u8,
+    _threshold: u8,
     shares_dir: PathBuf,
     share_files: Vec<PathBuf>,
 ) -> Result<()> {
-    // Jeśli nie mamy TTY, pozwól na tryb nieinteraktywny (env var lub pipe)
-
-    let mut shares_to_send: Vec<(u8, String)> = Vec::new();
-
-    if stdin().is_terminal() {
-        // Interactive TTY mode: load ShareFileRecord from provided files or from shares_dir
-        let mut records: Vec<ShareFileRecord> = Vec::new();
-
-        if !share_files.is_empty() {
-            println!("[INFO] Wczytywanie udziałów z podanych plików...");
-            for p in share_files.iter() {
-                let p = p.clone();
-                if !p.is_file() {
-                    println!("[WARN] Pomijam nieistniejący plik: {}", p.display());
-                    continue;
-                }
-                let content = tokio::fs::read_to_string(&p)
-                    .await
-                    .with_context(|| format!("Nie można odczytać pliku: {}", p.display()))?;
-                let record: ShareFileRecord = serde_json::from_str(&content)
-                    .with_context(|| format!("Niepoprawny JSON w pliku: {}", p.display()))?;
-                records.push(record);
+    let manifest = load_keyring_manifest(&shares_dir)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("A signed keyring manifest is required for unseal"))?;
+    match send_hsm_request(&socket_path, &HsmRequest::Status, None).await? {
+        HsmResponse::StatusInfo {
+            initialized,
+            keyring_loaded: true,
+            active_key_version,
+            ..
+        } => {
+            if manifest.active_version != Some(active_key_version) {
+                bail!(
+                    "Loaded vHSM active version does not match the signed manifest; refusing to replace the loaded keyring"
+                );
             }
-        } else {
+            if initialized {
+                match send_hsm_request(
+                    &socket_path,
+                    &HsmRequest::VerifyCurrentKeyringManifest {
+                        manifest: manifest.clone(),
+                    },
+                    None,
+                )
+                .await?
+                {
+                    HsmResponse::KeyringManifestVerified => {
+                        println!(
+                            "Signed keyring manifest is already loaded, authorized, and verified; no unseal action was needed."
+                        );
+                        return Ok(());
+                    }
+                    HsmResponse::Error { .. } => {
+                        bail!(
+                            "Loaded vHSM keyring does not match the signed manifest; refusing to continue"
+                        )
+                    }
+                    _ => bail!("Unexpected vHSM response while checking the loaded manifest"),
+                }
+            }
             println!(
-                "[INFO] Wczytywanie udziałów z katalogu: {}",
-                shares_dir.display()
+                "Keyring is loaded but awaiting KMS authorization; do not generate or replace shares."
             );
-            records = load_share_directory(&shares_dir).await?;
+            return Ok(());
         }
-
-        if records.len() < threshold as usize {
-            bail!(
-                "Znaleziono za mało plików udziałów: {} (wymagane: {})",
-                records.len(),
-                threshold
-            );
+        HsmResponse::StatusInfo { .. } => {}
+        HsmResponse::Error { code, message } => {
+            bail!("Could not inspect vHSM before unseal [{code}]: {message}")
         }
-
-        // Sortowanie udziałów po indeksie Oficera
-        records.sort_by_key(|r| r.index);
-
-        println!("\n[UNSEAL] Wymagana autoryzacja {} Oficerów.", threshold);
-
-        const MAX_ATTEMPTS: u8 = 3;
-        for record in records.into_iter() {
-            if shares_to_send.len() >= threshold as usize {
-                break;
-            }
-
-            let mut success = false;
-            for attempt in 1..=MAX_ATTEMPTS {
-                let password = Password::new()
-                    .with_prompt(format!(
-                        "Podaj PIN/hasło dla Oficera nr {} (próba {}/{})",
-                        record.index, attempt, MAX_ATTEMPTS
-                    ))
-                    .allow_empty_password(false)
-                    .interact()
-                    .context("Błąd odczytu z terminala")?;
-
-                if password.trim().is_empty() {
-                    println!("Hasło nie może być puste!");
-                    continue;
-                }
-
-                match decrypt_bytes_with_password(&password, &record.container) {
-                    Ok(decrypted) => {
-                        let plaintext_z = Zeroizing::new(decrypted);
-                        let share_str = match String::from_utf8(plaintext_z.to_vec()) {
-                            Ok(s) => s,
-                            Err(_) => hex::encode(&*plaintext_z),
-                        };
-                        shares_to_send.push((record.index, share_str));
-                        println!("[OK] Odszyfrowano udział Oficera nr {}", record.index);
-                        success = true;
-                        break;
-                    }
-                    Err(_) => {
-                        if attempt < MAX_ATTEMPTS {
-                            println!(
-                                "Niepoprawne hasło dla Oficera nr {}. Spróbuj ponownie.",
-                                record.index
-                            );
-                        } else {
-                            println!(
-                                "Niepoprawne hasło dla Oficera nr {}. Pomijam ten plik po {} próbach.",
-                                record.index, MAX_ATTEMPTS
-                            );
-                        }
-                    }
-                }
-            }
-
-            if !success {
-                // continue to next record; we'll check later if we have enough shares
-                continue;
-            }
-        }
-
-        if shares_to_send.len() < threshold as usize {
-            bail!(
-                "Nie udało się odszyfrować wystarczającej liczby udziałów (wymagane: {}).",
-                threshold
-            );
-        }
+        _ => bail!("Unexpected vHSM status response before unseal"),
+    }
+    let records = if share_files.is_empty() {
+        load_share_directory(&shares_dir).await?
     } else {
-        // Non-interactive: attempt to read shares from env var or stdin pipe
-        if !stdin().is_terminal() {
-            if let Ok(env_shares) = std::env::var("UNSEAL_SHARES") {
-                // Expected format: lines "index:share_hex" separated by newlines
-                for line in env_shares.lines() {
-                    let ln = line.trim();
-                    if ln.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = ln.find(':') {
-                        let idx = ln[..pos]
-                            .trim()
-                            .parse::<u8>()
-                            .context("Invalid share index in UNSEAL_SHARES")?;
-                        let share = ln[pos + 1..].trim().to_string();
-                        shares_to_send.push((idx, share));
-                    } else {
-                        bail!("UNSEAL_SHARES has invalid format; expected lines 'index:share'")
-                    }
-                }
+        let mut records = Vec::with_capacity(share_files.len());
+        for path in share_files {
+            let text = fs::read_to_string(&path)
+                .await
+                .with_context(|| format!("Cannot read share file {}", path.display()))?;
+            let record: ShareFileRecord = serde_json::from_str(&text)
+                .with_context(|| format!("Invalid share file {}", path.display()))?;
+            validate_share_record(&record)
+                .with_context(|| format!("Share integrity check failed for {}", path.display()))?;
+            records.push(record);
+        }
+        records
+    };
+    let versions = recover_all_manifest_shares(&manifest, records).await?;
+    let active_version = manifest.active_version;
+
+    match send_hsm_request(
+        &socket_path,
+        &HsmRequest::LoadMasterKeyring { manifest, versions },
+        None,
+    )
+    .await?
+    {
+        HsmResponse::MasterKeyInitialized => {
+            if let Some(version) = active_version {
+                println!(
+                    "Shamir threshold satisfied; signed keyring restored. Manifest-selected active version: {version}."
+                );
             } else {
-                // Read from stdin pipe
-                let mut stdin_buf = String::new();
-                tokio::io::stdin().read_to_string(&mut stdin_buf).await?;
-                for line in stdin_buf.lines() {
-                    let ln = line.trim();
-                    if ln.is_empty() {
-                        continue;
-                    }
-                    if let Some(pos) = ln.find(':') {
-                        let idx = ln[..pos]
-                            .trim()
-                            .parse::<u8>()
-                            .context("Invalid share index from stdin")?;
-                        let share = ln[pos + 1..].trim().to_string();
-                        shares_to_send.push((idx, share));
-                    } else {
-                        bail!("Stdin input has invalid format; expected lines 'index:share'");
-                    }
-                }
+                println!(
+                    "Pending keyring restored without activation. Explicit approval and activation are still required."
+                );
             }
-        }
-    }
-
-    send_init_master_key_request(socket_path, threshold, shares_to_send).await
-}
-
-async fn send_init_master_key_request(
-    socket_path: String,
-    threshold: u8,
-    shares: Vec<(u8, String)>,
-) -> Result<()> {
-    let mut seen_indices = HashSet::with_capacity(shares.len());
-    for (index, _) in &shares {
-        if !seen_indices.insert(index) {
-            bail!(
-                "Wykryto powielony indeks Oficera ({index})! Każdy udział musi pochodzić od innego Oficera."
-            );
-        }
-    }
-
-    let request = HsmRequest::InitMasterKey { threshold, shares };
-
-    match send_hsm_request(&socket_path, &request, None).await {
-        Ok(HsmResponse::MasterKeyInitialized) => {
-            println!("✅ Master Key został pomyślnie odtworzony w vHSM! Daemon jest gotowy.");
             Ok(())
         }
-        Ok(HsmResponse::Error { code, message }) => {
-            bail!("Błąd odblokowania vHSM [{code}]: {message}")
+        HsmResponse::Error { code, message } => bail!("vHSM rejected keyring [{code}]: {message}"),
+        _ => bail!("Unexpected vHSM response while restoring keyring"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kms_core::hsm::protocol::MasterKeyShares;
+
+    fn parse_versioned_share_lines(input: &str, threshold: u8) -> Result<Vec<MasterKeyShares>> {
+        let mut grouped = std::collections::BTreeMap::<u32, Vec<(u8, String)>>::new();
+        for line in input.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            let mut fields = line.splitn(3, ':');
+            let version = fields.next().context("missing version")?.parse::<u32>()?;
+            let index = fields.next().context("missing index")?.parse::<u8>()?;
+            let share = fields.next().context("missing share")?.to_string();
+            grouped.entry(version).or_default().push((index, share));
         }
-        Ok(_) => bail!("Nieoczekiwana odpowiedź z vHSM"),
-        Err(err) => bail!("Błąd komunikacji z vHSM: {err}"),
+        grouped
+            .into_iter()
+            .map(|(version, shares)| {
+                if shares.len() < threshold as usize {
+                    bail!("Not enough shares for version {version}");
+                }
+                let mut indices = std::collections::HashSet::new();
+                if shares.iter().any(|(index, _)| !indices.insert(*index)) {
+                    bail!("Duplicate share index");
+                }
+                Ok(MasterKeyShares {
+                    version,
+                    threshold,
+                    total_shares: shares.len() as u8,
+                    shares,
+                })
+            })
+            .collect()
+    }
+
+    #[test]
+    fn noninteractive_shares_are_grouped_by_version() -> Result<()> {
+        let versions = parse_versioned_share_lines("1:1:a\n1:2:b\n3:1:c\n3:2:d\n", 2)?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0].version, 1);
+        assert_eq!(versions[1].version, 3);
+        assert!(parse_versioned_share_lines("1:1:a\n1:1:b\n", 2).is_err());
+        Ok(())
     }
 }

@@ -1,4 +1,28 @@
+use crate::crypto::envelope::CiphertextContext;
+use crate::keyring_manifest::KeyringManifest;
 use serde::{Deserialize, Serialize};
+use std::fmt;
+use zeroize::ZeroizeOnDrop;
+
+#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
+pub struct MasterKeyShares {
+    pub version: u32,
+    pub threshold: u8,
+    pub total_shares: u8,
+    pub shares: Vec<(u8, String)>,
+}
+
+impl fmt::Debug for MasterKeyShares {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("MasterKeyShares")
+            .field("version", &self.version)
+            .field("threshold", &self.threshold)
+            .field("share_count", &self.shares.len())
+            .field("shares", &"[REDACTED]")
+            .finish()
+    }
+}
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub enum HsmRequest {
@@ -9,10 +33,44 @@ pub enum HsmRequest {
         threshold: u8,
         total_shares: u8,
     },
-    // Stare InitMasterKey zostawiamy np. do odzyskiwania
-    InitMasterKey {
+    LoadMasterKeyring {
+        manifest: KeyringManifest,
+        versions: Vec<MasterKeyShares>,
+    },
+    VerifyPendingMasterKeyShares {
+        ceremony_id: uuid::Uuid,
+        shares: MasterKeyShares,
+    },
+    AuthenticateKeyringManifest {
+        manifest: KeyringManifest,
+        signer_key_version: u32,
+    },
+    CommitPendingMasterKeyManifest {
+        manifest: KeyringManifest,
+    },
+    CancelUncommittedPendingMasterKey {
+        version: u32,
+        ceremony_id: uuid::Uuid,
+    },
+    ActivateMasterKeyVersion {
+        manifest: KeyringManifest,
+        versions: Vec<MasterKeyShares>,
+    },
+    FinalizeMasterKeyActivation {
+        manifest: KeyringManifest,
+    },
+    CancelPreparedMasterKeyActivation {
+        ceremony_id: uuid::Uuid,
+    },
+    VerifyCurrentKeyringManifest {
+        manifest: KeyringManifest,
+    },
+    AuthorizeKeyringOperations {
+        manifest: KeyringManifest,
+    },
+    GenerateMasterKeyVersion {
         threshold: u8,
-        shares: Vec<(u8, String)>,
+        total_shares: u8,
     },
     GenerateKek {
         algorithm: String,
@@ -63,11 +121,13 @@ pub enum HsmRequest {
     Encrypt {
         key_id: String,
         key_version: Option<u32>,
+        context: CiphertextContext,
         plaintext: Vec<u8>,
     },
     Decrypt {
         key_id: String,
         key_version: Option<u32>,
+        context: CiphertextContext,
         ciphertext: Vec<u8>,
     },
 }
@@ -77,12 +137,24 @@ pub enum HsmResponse {
     Pong,
     StatusInfo {
         initialized: bool,
+        keyring_loaded: bool,
         active_key_version: u32,
+        pending_key_versions: Vec<u32>,
     },
-    // Odpowiedź z udziałami wygenerowanymi wewnątrz HSM
-    CeremonyGenerated {
-        shares: Vec<(u8, String)>,
+    PendingMasterKeyGenerated {
+        ceremony_id: uuid::Uuid,
+        shares: MasterKeyShares,
     },
+    PendingMasterKeyVerified,
+    MasterKeyActivationPrepared,
+    MasterKeyActivationCancelled,
+    KeyringManifestVerified,
+    KeyringOperationsAuthorized,
+    KeyringManifestAuthenticated {
+        manifest: KeyringManifest,
+    },
+    PendingMasterKeyManifestCommitted,
+    PendingMasterKeyCeremonyCancelled,
     MasterKeyInitialized,
     KekGenerated {
         wrapped_kek: Vec<u8>,

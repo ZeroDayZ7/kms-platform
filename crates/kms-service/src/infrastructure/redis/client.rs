@@ -1,11 +1,14 @@
 use crate::config::RedisConfig;
 use crate::errors::{AppError, AppResult};
-use fred::prelude::*;
+use fred::{clients::SubscriberClient, prelude::*};
 use std::time::Duration;
 
 pub struct RedisManager {
     client: Client,
+    config: Config,
 }
+
+pub const KEY_CACHE_INVALIDATION_CHANNEL: &str = "kms:key-cache:invalidate:v1";
 
 impl RedisManager {
     pub async fn new(config: &RedisConfig) -> AppResult<Self> {
@@ -29,7 +32,7 @@ impl RedisManager {
         let perf_config = PerformanceConfig::default();
 
         let client = Client::new(
-            redis_config,
+            redis_config.clone(),
             Some(perf_config),
             None,
             Some(reconnect_policy),
@@ -44,7 +47,10 @@ impl RedisManager {
                     port = %config.port,
                     "🚀 Connected to Redis"
                 );
-                Ok(Self { client })
+                Ok(Self {
+                    client,
+                    config: redis_config,
+                })
             }
             Ok(Err(e)) => Err(AppError::from(e)),
             Err(_) => Err(AppError::ConfigError(
@@ -92,6 +98,19 @@ impl RedisManager {
 
     pub async fn ping(&self) -> AppResult<()> {
         Ok(self.client.ping::<()>(None).await?)
+    }
+
+    pub async fn publish_key_cache_invalidation(&self, event: &str) -> AppResult<()> {
+        self.client
+            .publish::<i64, _, _>(KEY_CACHE_INVALIDATION_CHANNEL, event)
+            .await?;
+        Ok(())
+    }
+
+    pub fn new_key_cache_subscriber(&self) -> AppResult<SubscriberClient> {
+        let mut builder = Builder::from_config(self.config.clone());
+        builder.set_policy(ReconnectPolicy::new_exponential(0, 100, 5000, 2));
+        builder.build_subscriber_client().map_err(AppError::from)
     }
 
     pub async fn close(&self) -> AppResult<()> {

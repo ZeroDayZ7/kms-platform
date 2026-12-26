@@ -100,8 +100,13 @@ pub fn combine_shares(shares: &[SecretShare]) -> std::result::Result<Vec<u8>, Km
     // The underlying `unlock` expects the share payloads in the same textual
     // form as `gen_shares` returned. We standardized our `SecretShare.value` to
     // be a hex payload, so pass that directly to `unlock` (it accepts hex).
-    let share_strings: Vec<String> = shares.iter().map(|share| share.value.to_string()).collect();
-    let recovered_bytes = unlock(&share_strings).map_err(|e| {
+    let share_strings = Zeroizing::new(
+        shares
+            .iter()
+            .map(|share| share.value.to_string())
+            .collect::<Vec<String>>(),
+    );
+    let recovered_bytes = unlock(share_strings.as_ref()).map_err(|e| {
         KmsCoreError::Sss(format!(
             "Failed to reconstruct secret from {} shares: {}",
             share_strings.len(),

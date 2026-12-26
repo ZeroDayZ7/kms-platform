@@ -1,5 +1,6 @@
 //crates/kms-core/src/hsm/client.rs
 
+use crate::crypto::envelope::CiphertextContext;
 use crate::hsm::protocol::{HsmRequest, HsmResponse};
 use std::time::Duration;
 use thiserror::Error;
@@ -143,6 +144,7 @@ pub async fn encrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     plaintext: &[u8],
     timeout: Option<Duration>,
 ) -> HsmResult<Vec<u8>> {
@@ -150,6 +152,7 @@ pub async fn encrypt_via_hsm(
     let req = HsmRequest::Encrypt {
         key_id: key_id.to_string(),
         key_version,
+        context,
         plaintext: plaintext.to_vec(),
     };
 
@@ -176,6 +179,7 @@ pub async fn decrypt_via_hsm(
     socket_path: &str,
     key_id: &str,
     key_version: Option<u32>,
+    context: CiphertextContext,
     ciphertext: &[u8],
     timeout: Option<Duration>,
 ) -> HsmResult<Vec<u8>> {
@@ -183,6 +187,7 @@ pub async fn decrypt_via_hsm(
     let req = HsmRequest::Decrypt {
         key_id: key_id.to_string(),
         key_version,
+        context,
         ciphertext: ciphertext.to_vec(),
     };
 
@@ -251,6 +256,7 @@ pub async fn generate_random_bytes_via_hsm(
 
 pub async fn generate_root_ca_via_hsm(
     socket_path: &str,
+    ca_tag: &str,
     algorithm: &str,
     timeout: Option<Duration>,
 ) -> HsmResult<(
@@ -260,12 +266,7 @@ pub async fn generate_root_ca_via_hsm(
     String,
     Option<String>,
 )> {
-    let req = HsmRequest::InitRootCa {
-        ca_tag: "root".to_string(),
-        common_name: "kms-root-ca".to_string(),
-        validity_days: 365 * 20,
-        algorithm: algorithm.to_string(),
-    };
+    let req = init_root_ca_request(ca_tag, algorithm);
 
     match send_hsm_request(socket_path, &req, timeout).await? {
         HsmResponse::RootCaKeyGenerated {
@@ -285,6 +286,15 @@ pub async fn generate_root_ca_via_hsm(
             "vHSM InitRootCa failed ({code}): {message}"
         ))),
         _ => Err(HsmClientError::InvalidResponse),
+    }
+}
+
+fn init_root_ca_request(ca_tag: &str, algorithm: &str) -> HsmRequest {
+    HsmRequest::InitRootCa {
+        ca_tag: ca_tag.to_string(),
+        common_name: "kms-root-ca".to_string(),
+        validity_days: 365 * 20,
+        algorithm: algorithm.to_string(),
     }
 }
 
@@ -340,5 +350,13 @@ mod tests {
     fn validate_key_version_rejects_mismatch() {
         let res = validate_key_version(Some(3), 4);
         assert!(res.is_err());
+    }
+
+    #[test]
+    fn init_root_ca_request_preserves_the_requested_ca_tag() {
+        assert!(matches!(
+            init_root_ca_request("tenant-ca", "ECDSA_P256"),
+            HsmRequest::InitRootCa { ca_tag, .. } if ca_tag == "tenant-ca"
+        ));
     }
 }

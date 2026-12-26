@@ -7,10 +7,10 @@ use crate::{
     config::acl::{CompiledAcl, ControlAction, authorize_control_action},
     domain::{
         audit::{
-            models::{AuditAction, RequestContext},
+            models::{AuditAction, AuditLog, AuditStatus, RequestContext},
             service::AuditService,
         },
-        crypto::KmsCryptoService,
+        crypto::{KmsCryptoService, key_material_context},
         keys::{
             models::{KeyAlgorithm, KeyPairEntity, KeyPurpose, ServiceId},
             repository::KeyRepository,
@@ -24,6 +24,19 @@ pub struct GenerateKeyPairInput {
     pub service_id: ServiceId,
     pub algorithm: KeyAlgorithm,
     pub purpose: KeyPurpose,
+}
+
+fn may_generate_or_rotate_for(acl: &CompiledAcl, caller: &ServiceId, target: &ServiceId) -> bool {
+    authorize_control_action(acl, caller, &ControlAction::GenerateKeys)
+        || authorize_control_action(acl, caller, &ControlAction::RotateAllKeys)
+        || (caller == target
+            && authorize_control_action(acl, caller, &ControlAction::RotateOwnKeys))
+}
+
+fn may_replace_existing_key(acl: &CompiledAcl, caller: &ServiceId, target: &ServiceId) -> bool {
+    authorize_control_action(acl, caller, &ControlAction::RotateAllKeys)
+        || (caller == target
+            && authorize_control_action(acl, caller, &ControlAction::RotateOwnKeys))
 }
 
 pub struct GenerateKeyPairUseCase<R, A> {
@@ -57,21 +70,7 @@ where
         ctx: &RequestContext,
         input: GenerateKeyPairInput,
     ) -> AppResult<KeyPairEntity> {
-        let has_generate_permission = authorize_control_action(
-            &self.acl_policy,
-            &input.caller_service,
-            &ControlAction::GenerateKeys,
-        ) || authorize_control_action(
-            &self.acl_policy,
-            &input.caller_service,
-            &ControlAction::RotateOwnKeys,
-        ) || authorize_control_action(
-            &self.acl_policy,
-            &input.caller_service,
-            &ControlAction::RotateAllKeys,
-        );
-
-        if !has_generate_permission {
+        if !may_generate_or_rotate_for(&self.acl_policy, &input.caller_service, &input.service_id) {
             self.audit_service
                 .record_access_denied(
                     ctx,
@@ -87,13 +86,22 @@ where
             .get_active_key(&input.service_id, input.algorithm)
             .await?;
 
+        if current_key.is_some()
+            && !may_replace_existing_key(&self.acl_policy, &input.caller_service, &input.service_id)
+        {
+            self.audit_service
+                .record_access_denied(
+                    ctx,
+                    AuditAction::GenerateKey,
+                    "ACL policy does not permit replacing an existing key",
+                )
+                .await?;
+            return Err(AppError::Unauthorized);
+        }
+
+        let replacing_existing = current_key.is_some();
         let version = match current_key {
-            Some(ref key) => {
-                self.key_repo
-                    .deactivate_keys_for_service(&input.service_id, input.algorithm)
-                    .await?;
-                key.version + 1
-            }
+            Some(ref key) => key.version + 1,
             None => 1,
         };
 
@@ -115,7 +123,10 @@ where
         // DODANO: .await
         let encrypted_private_key = self
             .crypto_service
-            .encrypt_private_key(generated_pair.private_key_bytes.as_bytes())
+            .encrypt(
+                generated_pair.private_key_bytes.as_bytes(),
+                key_material_context(&input.service_id.0, input.algorithm, version),
+            )
             .await?;
 
         let target_service = input.service_id.clone();
@@ -132,21 +143,77 @@ where
             expires_at: None,
         };
 
-        self.key_repo.save_key(&entity).await?;
-        self.audit_service
-            .record_success(
-                ctx,
-                AuditAction::GenerateKey,
-                Some(json!({
-                    "target_service": target_service.0,
+        let audit = AuditLog::new(
+            uuid::Uuid::now_v7(),
+            input.caller_service.clone(),
+            target_service,
+            AuditAction::GenerateKey,
+            input.algorithm,
+            AuditStatus::Success,
+            None,
+            Some(ctx.operation_id.clone()),
+            Some(ctx.operation_id.clone()),
+            Some(entity.id.to_string()),
+            Some(
+                json!({
+                    "target_service": entity.service_id.0,
                     "algorithm": input.algorithm,
                     "key_id": entity.id,
                     "version": entity.version,
                     "purpose": input.purpose
-                })),
-            )
+                })
+                .to_string(),
+            ),
+            Utc::now(),
+        );
+        self.key_repo
+            .save_key_with_audit(&entity, replacing_existing, audit)
             .await?;
 
         Ok(entity)
+    }
+}
+
+#[cfg(test)]
+mod authorization_tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    fn acl(caller: &str, actions: &[ControlAction]) -> CompiledAcl {
+        CompiledAcl {
+            actions: HashMap::from([(
+                caller.to_string(),
+                actions.iter().cloned().collect::<HashSet<_>>(),
+            )]),
+            ..CompiledAcl::default()
+        }
+    }
+
+    #[test]
+    fn rotate_own_keys_is_scoped_to_the_authenticated_service() {
+        let caller = ServiceId("service-a".into());
+        let target = ServiceId("service-b".into());
+        let policy = acl("service-a", &[ControlAction::RotateOwnKeys]);
+
+        assert!(may_generate_or_rotate_for(&policy, &caller, &caller));
+        assert!(!may_generate_or_rotate_for(&policy, &caller, &target));
+        assert!(!may_replace_existing_key(&policy, &caller, &target));
+    }
+
+    #[test]
+    fn generating_a_new_key_does_not_authorize_replacing_an_existing_key() {
+        let caller = ServiceId("service-a".into());
+        let policy = acl("service-a", &[ControlAction::GenerateKeys]);
+
+        assert!(may_generate_or_rotate_for(
+            &policy,
+            &caller,
+            &ServiceId("service-b".into())
+        ));
+        assert!(!may_replace_existing_key(
+            &policy,
+            &caller,
+            &ServiceId("service-b".into())
+        ));
     }
 }

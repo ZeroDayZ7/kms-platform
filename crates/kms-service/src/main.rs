@@ -1,8 +1,16 @@
 use anyhow::Context;
 use chrono::Utc;
 use clap::{Parser, Subcommand};
+use kms_core::hsm::{
+    client::send_hsm_request,
+    protocol::{HsmRequest, HsmResponse},
+};
+use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
 use kms_service::application::use_cases::rewrap_keys::{RewrapKeysInput, rewrap_keys};
-use kms_service::bootstrap::{bootstrap_keys, wait_for_vhsm_unsealed};
+use kms_service::bootstrap::{
+    bootstrap_keys, verify_and_preload_existing_keys, wait_for_vhsm_keyring_loaded,
+    wait_for_vhsm_unsealed,
+};
 use kms_service::config;
 use kms_service::domain::{
     audit::{
@@ -28,10 +36,12 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Serve,
+    /// Explicitly create missing service keys configured by the ACL (never run by Serve).
+    BootstrapKeys,
     Rewrap {
         #[arg(long)]
         target_version: i32,
-        #[arg(long, default_value_t = 100)]
+        #[arg(long, default_value_t = 25)]
         batch_size: usize,
     },
 }
@@ -54,9 +64,6 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
     match cli.command {
         Command::Serve => {
-            // 1. Sprawdzamy gotowość HSM przed podłączeniem do bazy danych i bootstrapem
-            wait_for_vhsm_unsealed(&settings.crypto.hsm_socket_path).await?;
-
             let shutdown_token = CancellationToken::new();
 
             // 2. Inicjalizacja połączenia z bazy DB / Redis
@@ -65,6 +72,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 .context("Krytyczny błąd inicjalizacji AppState")?;
 
             let startup_audit = PgAuditRepository::new(state.db.clone());
+            prepare_vhsm_for_kms(&state, &startup_audit, &settings.crypto.hsm_socket_path).await?;
             startup_audit
                 .record(AuditLog::new(
                     uuid::Uuid::now_v7(),
@@ -85,15 +93,15 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
             info!("🧠 Application state initialized");
 
-            // 3. Generowanie i zaszyfrowanie brakujących kluczy w DB
-            bootstrap_keys(
+            // Normal startup is read-only with respect to configured key inventory.
+            verify_and_preload_existing_keys(
                 &settings.acl,
                 state.key_repo.clone(),
                 state.crypto_service.clone(),
                 state.key_cache.clone(),
             )
             .await
-            .context("Krytyczny błąd bootstrapu kluczy KMS")?;
+            .context("Required ACL keys are missing or unavailable; run `make bootstrap-keys-dev` explicitly")?;
 
             let addr: SocketAddr = format!("{}:{}", settings.server.host, settings.server.port)
                 .parse()
@@ -135,10 +143,10 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
                 match UnixListener::bind(&socket_path) {
                     Ok(listener) => {
-                        // set permissive socket permissions so other containers/users can connect
+                        // Only the KMS app group (GID 10001) may invoke the SPIRE signing bridge.
                         if let Err(err) = std::fs::set_permissions(
                             &socket_path,
-                            std::fs::Permissions::from_mode(0o666),
+                            std::fs::Permissions::from_mode(0o660),
                         ) {
                             tracing::warn!(error = ?err, "Failed to set permissions on KMS socket {}", socket_path);
                         }
@@ -184,7 +192,6 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                 csr_pem: String,
                                                 ca_tag: String,
                                                 validity_days: u32,
-                                                caller_service: String,
                                             }
 
                                             #[derive(serde::Serialize)]
@@ -214,7 +221,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                             let usecase = kms_service::application::use_cases::sign_intermediate_ca::SignIntermediateCaUseCase::new(audit_service);
 
                                             let input = kms_service::application::use_cases::sign_intermediate_ca::SignIntermediateCaInput {
-                                                caller_service: kms_service::domain::keys::models::ServiceId(req.caller_service),
+                                                // The OS-protected UDS is dedicated to the SPIRE server. Never
+                                                // accept an ACL principal from the request payload.
+                                                caller_service: kms_service::domain::keys::models::ServiceId("spire".into()),
                                                 ca_tag: req.ca_tag.clone(),
                                                 csr_pem: req.csr_pem.clone(),
                                                 validity_days: req.validity_days,
@@ -323,6 +332,27 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             state.shutdown().await;
             info!("✅ Server shutdown complete");
         }
+        Command::BootstrapKeys => {
+            let shutdown_token = CancellationToken::new();
+            let state = AppState::new(settings.clone(), shutdown_token.clone())
+                .await
+                .context("Could not initialize KMS state for explicit key bootstrap")?;
+            let audit_repo = PgAuditRepository::new(state.db.clone());
+            prepare_vhsm_for_kms(&state, &audit_repo, &settings.crypto.hsm_socket_path).await?;
+            bootstrap_keys(
+                &settings.acl,
+                state.key_repo.clone(),
+                state.crypto_service.clone(),
+                state.key_cache.clone(),
+            )
+            .await
+            .context("Explicit ACL key bootstrap failed")?;
+            shutdown_token.cancel();
+            state.shutdown().await;
+            println!(
+                "Configured ACL keys are present. No Shamir shares or master keys were generated."
+            );
+        }
         Command::Rewrap {
             target_version,
             batch_size,
@@ -333,23 +363,182 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                 .await
                 .context("Krytyczny błąd inicjalizacji AppState")?;
 
-            let count = rewrap_keys(
+            let result = rewrap_keys(
                 state.key_repo.clone(),
                 state.crypto_service.clone(),
+                state.audit_service.clone(),
+                Arc::new(settings.acl.compile()),
                 RewrapKeysInput {
                     target_master_version: target_version,
                     batch_size,
+                    // The local command uses a distinct system principal. It must be
+                    // explicitly granted RewrapKeys in services_acl.toml.
+                    // This local operator command is an explicit kms-cli principal,
+                    // separately granted RewrapKeys in services_acl.toml.
+                    caller_service: ServiceId("kms-cli".into()),
+                    operation_id: uuid::Uuid::now_v7(),
                 },
             )
             .await
             .context("Failed to rewrap keys")?;
 
             info!(
-                "✅ Rewrapped {} keys to master version {}",
-                count, target_version
+                "✅ Rewrapped {} keys in this run ({} total) to master version {}; completed={}",
+                result.rewrapped_this_run, result.total_rewrapped, target_version, result.completed
             );
         }
     }
 
+    Ok(())
+}
+
+async fn prepare_vhsm_for_kms(
+    state: &AppState,
+    audit_repo: &PgAuditRepository,
+    hsm_socket_path: &str,
+) -> anyhow::Result<()> {
+    wait_for_vhsm_keyring_loaded(hsm_socket_path)
+        .await
+        .context("vHSM has not restored the signed keyring; inspect `make dev-status` and run `make unlock-dev`")?;
+    record_unlogged_master_key_activations(state, audit_repo, hsm_socket_path)
+        .await
+        .context(
+            "Could not reconcile master-key activation audit or authorize the signed manifest",
+        )?;
+    wait_for_vhsm_unsealed(hsm_socket_path)
+        .await
+        .context("vHSM is not authorized for cryptographic operations")?;
+    Ok(())
+}
+
+async fn record_unlogged_master_key_activations(
+    state: &AppState,
+    audit_repo: &PgAuditRepository,
+    hsm_socket_path: &str,
+) -> anyhow::Result<()> {
+    let manifest_path = std::env::var("KMS_KEYRING_MANIFEST_PATH")
+        .unwrap_or_else(|_| "./out/shares/keyring.json".to_string());
+    let bytes = tokio::fs::read(&manifest_path)
+        .await
+        .with_context(|| format!("Cannot read active keyring manifest at {manifest_path}"))?;
+    let manifest: KeyringManifest =
+        serde_json::from_slice(&bytes).context("Keyring manifest is invalid JSON")?;
+    match send_hsm_request(
+        hsm_socket_path,
+        &HsmRequest::VerifyCurrentKeyringManifest {
+            manifest: manifest.clone(),
+        },
+        None,
+    )
+    .await
+    .context("Could not verify keyring manifest with vHSM")?
+    {
+        HsmResponse::KeyringManifestVerified => {}
+        HsmResponse::Error { code, message } => {
+            anyhow::bail!("vHSM rejected startup audit manifest [{code}]: {message}");
+        }
+        _ => anyhow::bail!("Unexpected vHSM response while verifying audit manifest"),
+    }
+    let active_version = manifest
+        .active_version
+        .ok_or_else(|| anyhow::anyhow!("Keyring manifest has no explicitly Active version"))?;
+    if manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status == MasterKeyStatus::Active)
+        .count()
+        != 1
+        || !manifest.versions.iter().any(|entry| {
+            entry.key_version == active_version && entry.key_status == MasterKeyStatus::Active
+        })
+    {
+        anyhow::bail!("Keyring manifest active version/status is inconsistent");
+    }
+
+    let recorded_activation_ids: Vec<String> = sqlx::query_scalar(
+        "SELECT operation_id FROM audit_logs WHERE action = 'MasterKeyActivated' AND operation_id IS NOT NULL",
+    )
+    .fetch_all(&state.db)
+    .await
+    .context("Failed to read previously recorded master-key activations")?;
+    let manifest_ceremony_ids: std::collections::HashSet<String> = manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status != MasterKeyStatus::Pending)
+        .map(|entry| entry.ceremony_id.to_string())
+        .collect();
+    if recorded_activation_ids
+        .iter()
+        .any(|operation_id| !manifest_ceremony_ids.contains(operation_id))
+    {
+        anyhow::bail!(
+            "Keyring manifest is stale or incomplete relative to the durable activation audit history"
+        );
+    }
+
+    for version in manifest
+        .versions
+        .iter()
+        .filter(|entry| entry.key_status != MasterKeyStatus::Pending)
+    {
+        let operation_id = version.ceremony_id.to_string();
+        let already_recorded: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM audit_logs WHERE operation_id = $1 AND action = 'MasterKeyActivated')",
+        )
+        .bind(&operation_id)
+        .fetch_one(&state.db)
+        .await
+        .context("Failed to check activation audit history")?;
+        if already_recorded {
+            continue;
+        }
+
+        let metadata = serde_json::json!({
+            "keyring_id": manifest.keyring_id,
+            "manifest_generation": manifest.generation,
+            "key_version": version.key_version,
+            "algorithm_id": version.algorithm_id,
+            "key_purpose": version.key_purpose,
+            "wrapped_key_format": version.wrapped_key_format,
+            "status": format!("{:?}", version.key_status),
+        })
+        .to_string();
+        audit_repo
+            .record_once(AuditLog::new(
+                uuid::Uuid::now_v7(),
+                ServiceId("kms-ceremony-cli".to_string()),
+                ServiceId("keyring".to_string()),
+                AuditAction::MasterKeyActivated,
+                KeyAlgorithm::AES256GCM,
+                AuditStatus::Success,
+                None,
+                Some(operation_id.clone()),
+                Some(operation_id),
+                Some(version.key_version.to_string()),
+                Some(metadata),
+                Utc::now(),
+            ))
+            .await
+            .with_context(|| {
+                format!(
+                    "Failed to record activation of master-key version {}",
+                    version.key_version
+                )
+            })?;
+    }
+    match send_hsm_request(
+        hsm_socket_path,
+        &HsmRequest::AuthorizeKeyringOperations { manifest },
+        None,
+    )
+    .await
+    .context("Could not authorize the audited keyring for cryptographic operations")?
+    {
+        HsmResponse::KeyringOperationsAuthorized => {}
+        HsmResponse::Error { code, message } => {
+            anyhow::bail!("vHSM refused to authorize audited keyring [{code}]: {message}");
+        }
+        _ => anyhow::bail!("Unexpected vHSM response while authorizing keyring operations"),
+    }
     Ok(())
 }

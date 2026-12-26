@@ -173,11 +173,15 @@ async fn build_mtls_server_config_async(
         .context("invalid client trust bundle PEM from workload snapshot or file")?;
     root_store.add_parsable_certificates(client_anchors);
 
-    let verifier = WebPkiClientVerifier::builder(root_store.into())
-        .build()
-        .context("invalid mTLS client certificate verifier configuration")?;
+    let crypto_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(root_store.into(), crypto_provider.clone())
+            .build()
+            .context("invalid mTLS client certificate verifier configuration")?;
 
-    ServerConfig::builder()
+    ServerConfig::builder_with_provider(crypto_provider)
+        .with_safe_default_protocol_versions()
+        .context("failed to configure rustls protocol versions")?
         .with_client_cert_verifier(verifier)
         .with_single_cert(cert_chain, private_key)
         .context("failed to configure rustls server certificate and mTLS verifier")
@@ -246,6 +250,7 @@ async fn shutdown_signal(timeout: u64, shutdown_token: CancellationToken) {
     tokio::select! {
         _ = ctrl_c => info!("🛑 Ctrl+C received"),
         _ = terminate => info!("🛑 SIGTERM received"),
+        _ = shutdown_token.cancelled() => info!("🛑 Shutdown token received"),
     }
 
     shutdown_token.cancel();
@@ -390,11 +395,15 @@ mod tests {
 
         let mut roots = RootCertStore::empty();
         roots.add_parsable_certificates(vec![ca_der]);
-        let verifier = WebPkiClientVerifier::builder(roots.into())
-            .build()
-            .context("failed to build client verifier")?;
+        let crypto_provider = Arc::new(default_provider());
+        let verifier =
+            WebPkiClientVerifier::builder_with_provider(roots.into(), crypto_provider.clone())
+                .build()
+                .context("failed to build client verifier")?;
 
-        ServerConfig::builder()
+        ServerConfig::builder_with_provider(crypto_provider)
+            .with_safe_default_protocol_versions()
+            .context("failed to configure rustls protocol versions")?
             .with_client_cert_verifier(verifier)
             .with_single_cert(vec![cert_der], key_der)
             .context("failed to build mTLS server config")

@@ -6,9 +6,9 @@ Narzędzie CLI w Rust służące do przeprowadzania ceremonii kluczy oraz odblok
 
 ## Główne Funkcje
 
-- **Interaktywna Ceremonia (Interactive):** Zleca `vhsm-daemon` wygenerowanie nowego Master Key, odbiera udziały SSS i szyfruje każdy z nich wybranym hasłem/PIN-em Oficera (Argon2 + AES-GCM).
-- **Odblokowanie vHSM (Unseal):** Odtwarza Master Key w pamięci RAM daemona na podstawie wczytanych i odszyfrowanych udziałów SSS.
-- **Dedykowana Walidacja Bezpieczeństwa:** Weryfikuje unikalność indeksów Oficerów (Fast Fail UX) przed wysłaniem zapytania do socketa IPC.
+- **Dwuetapowa ceremonia:** `interactive` i `rotate-master-key` generują wyłącznie wersję `Pending`; wszystkie zaszyfrowane udziały muszą zostać zapisane, odczytane, odszyfrowane i zweryfikowane przez vHSM. Aktywacja wymaga osobnego, jawnego `activate-master-key`.
+- **Manifest keyringu:** `keyring.json` opisuje wymagane wersje i jest uwierzytelniany przez vHSM. `unseal` odtwarza wszystkie wersje wskazane manifestem, nigdy nie wybiera aktywnej wersji przez `max(version)` i nie aktywuje `Pending`.
+- **Integralność plików:** Udziały są zapisywane atomowo, bez nadpisywania istniejących plików, z kontrolą sumy i odczytem zwrotnym przed weryfikacją ceremonii.
 - **Zeroizacja:** Wszystkie klucze i sekrety w pamięci CLI są automatycznie czyszczone przy zwolnieniu pamięci (`Zeroize on Drop`).
 
 ---
@@ -23,6 +23,14 @@ Inicjalizuje `vhsm-daemon`, generuje Master Key w pamięci RAM daemona i zapisuj
 kms-ceremony-cli interactive --shares 5 --threshold 3 --output-dir ./out
 
 ```
+
+Ta komenda kończy się ze statusem `Pending`; nie udostępnia nowego klucza operacjom kryptograficznym. Po sprawdzeniu zapisanych udziałów aktywację wykonuje się osobno:
+
+```bash
+kms-ceremony-cli activate-master-key --shares-dir ./out/shares
+```
+
+Rotacja działa analogicznie: `rotate-master-key` przygotowuje i weryfikuje nową wersję, a `activate-master-key` przeprowadza jawne zatwierdzenie. Stare wersje pozostają w manifeście i są wymagane do odszyfrowywania starszych danych.
 
 **Uruchomienie w Dockerze:**
 
@@ -43,8 +51,9 @@ MSYS_NO_PATHCONV=1 docker compose --profile tools run --rm kms-ceremony-cli inte
 ```text
 out/
 └── shares/
-    ├── share_1.json
-    ├── share_2.json
+  ├── keyring.json
+  ├── master_key_v1_share_1.json
+  ├── master_key_v1_share_2.json
     └── ...
 
 ```
@@ -53,7 +62,7 @@ out/
 
 ### 2. Odblokowanie vHSM (`unseal`)
 
-Ładuje zaszyfrowane pliki udziałów z katalogu, prosi o hasła Oficerów i wysyła odszyfrowane udziały do `vhsm-daemon`.
+Ładuje wersje wymienione w uwierzytelnionym `keyring.json`, prosi o hasła Oficerów, weryfikuje zgodność udziałów i wysyła kompletny keyring do `vhsm-daemon`. Manifest `Pending` nie odblokuje operacji KMS.
 
 ```bash
 kms-ceremony-cli unseal --threshold 3 --shares-dir ./out/shares

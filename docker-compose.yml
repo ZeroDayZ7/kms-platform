@@ -76,12 +76,18 @@ services:
     environment:
       - RUST_LOG=${LOG__LEVEL:-debug}
       - LOG__FORMAT=${LOG__FORMAT:-pretty}
-      - VHSM__SOCKET_PATH=/run/vhsm/vhsm.sock
+      - CRYPTO__HSM_SOCKET_PATH=/run/vhsm/vhsm.sock
     volumes:
       - .:/app
       - cargo_cache:/usr/local/cargo/registry
       - target_cache:/app/target
       - vhsm_sockets:/run/vhsm
+    healthcheck:
+      test: ["CMD-SHELL", "test -S /run/vhsm/vhsm.sock"]
+      interval: 2s
+      timeout: 1s
+      retries: 15
+      start_period: 2s
 
   # region kms-ceremony-cli
   kms-ceremony-cli:
@@ -98,7 +104,7 @@ services:
       - VHSM__SOCKET_PATH=/run/vhsm/vhsm.sock
       - CRYPTO__HSM_SOCKET_PATH=/run/vhsm/vhsm.sock
       - KMS_CLI__SERVICE_ID=kms-cli
-      - KMS_CLI__SECRET=${ACL__SERVICES__KMS_CLI__SECRET:-super-long-random-secret-for-kms-cli-hmac-64-bytes}
+      - "KMS_CLI__SECRET=${ACL__SERVICES__KMS_CLI__SECRET:?Set ACL__SERVICES__KMS_CLI__SECRET in .env}"
       - KMS_CLI__SERVICE_URL=http://kms-service:8080
     volumes:
       - .:/app
@@ -111,7 +117,7 @@ services:
       - kms-internal-net
     depends_on:
       vhsm-daemon:
-        condition: service_started
+        condition: service_healthy
 # region volumes
 volumes:
   postgres_data:

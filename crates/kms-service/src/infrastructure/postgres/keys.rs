@@ -1,13 +1,17 @@
 use chrono::{DateTime, Utc};
 use kms_db::{
     PgPool,
-    repositories::{KeyDbRow, KeyQueries},
+    repositories::{
+        KeyDbRow, KeyQueries, RewrapJobClaim as DbRewrapJobClaim,
+        RewrapKeyUpdate as DbRewrapKeyUpdate, RewrapQueries,
+    },
 };
 use uuid::Uuid;
 
+use crate::infrastructure::redis::client::RedisManager;
 use crate::{
     domain::{
-        crypto::{EncryptedPrivateKey, KeyAlgorithm},
+        crypto::{EncryptedEnvelope, KeyAlgorithm},
         keys::{
             models::{KeyPairEntity, KeyPurpose, KeyStatus, ServiceId},
             repository::KeyRepository,
@@ -15,41 +19,105 @@ use crate::{
     },
     errors::{AppError, AppResult},
 };
+use std::sync::Arc;
 
 pub struct PgKeyRepository {
     pool: PgPool,
+    redis: Option<Arc<RedisManager>>,
 }
 
 impl PgKeyRepository {
     //#region new
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self { pool, redis: None }
+    }
+
+    pub fn with_redis(pool: PgPool, redis: Option<Arc<RedisManager>>) -> Self {
+        Self { pool, redis }
+    }
+
+    async fn publish_key_cache_invalidation(&self) {
+        if let Some(redis) = &self.redis
+            && let Err(error) = redis.publish_key_cache_invalidation("all").await
+        {
+            // Redis Pub/Sub is only a latency optimization. Consumers validate every
+            // cached version against PostgreSQL and periodically reconcile after reconnect.
+            tracing::warn!(
+                ?error,
+                "Key-cache invalidation publish failed; DB freshness checks remain authoritative"
+            );
+        }
     }
 }
 
-impl KeyRepository for PgKeyRepository {
-    async fn save_key(&self, key_pair: &KeyPairEntity) -> AppResult<()> {
-        let status = format!("{:?}", key_pair.status)
-            .replace("Deprecated { valid_until: ... }", "Deprecated");
-        let is_active = matches!(key_pair.status, KeyStatus::Active);
+fn parse_authoritative_master_key_version(metadata: &str) -> AppResult<i32> {
+    let value: serde_json::Value = serde_json::from_str(metadata)
+        .map_err(|_| AppError::Conflict("Authoritative Master Key state is invalid".into()))?;
+    value
+        .get("key_version")
+        .or_else(|| {
+            value
+                .get("metadata")
+                .and_then(|nested| nested.get("key_version"))
+        })
+        .and_then(serde_json::Value::as_i64)
+        .and_then(|version| i32::try_from(version).ok())
+        .filter(|version| *version > 0)
+        .ok_or_else(|| AppError::Conflict("Authoritative Master Key state is invalid".into()))
+}
 
-        KeyQueries::save_key(
-            &self.pool,
+impl KeyRepository for PgKeyRepository {
+    async fn get_authoritative_master_key_version(&self) -> AppResult<i32> {
+        let metadata: Option<String> = sqlx::query_scalar::<_, String>(
+            "SELECT metadata FROM audit_logs WHERE action = 'MasterKeyActivated' AND status = 'SUCCESS' ORDER BY sequence DESC LIMIT 1",
+        )
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|error| {
+            AppError::database_error_with_source(
+                "Could not verify authoritative Master Key version",
+                error,
+            )
+        })?;
+        let metadata = metadata.ok_or_else(|| {
+            AppError::Conflict("Authoritative Master Key state is unavailable".into())
+        })?;
+        parse_authoritative_master_key_version(&metadata)
+    }
+
+    async fn save_key_with_audit(
+        &self,
+        key_pair: &KeyPairEntity,
+        revoke_existing: bool,
+        audit: crate::domain::audit::models::AuditLog,
+    ) -> AppResult<()> {
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        let status = match key_pair.status {
+            KeyStatus::Active => "Active",
+            KeyStatus::Deprecated { .. } => "Deprecated",
+            KeyStatus::Revoked => "Revoked",
+            KeyStatus::Expired => "Expired",
+            KeyStatus::Compromised => "Compromised",
+        };
+        KeyQueries::save_key_with_audit_tx(
+            &mut tx,
             key_pair.id,
             &key_pair.service_id.0,
             &format!("{:?}", key_pair.algorithm),
             key_pair.version,
             &key_pair.encrypted_private_key.ciphertext,
+            key_pair.encrypted_private_key.master_key_version,
             &key_pair.public_key_pem,
             &format!("{:?}", key_pair.purpose),
-            &status,
-            is_active,
+            status,
+            matches!(key_pair.status, KeyStatus::Active),
+            revoke_existing,
+            super::audit::to_audit_event(audit),
         )
         .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })?;
-
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        self.publish_key_cache_invalidation().await;
         Ok(())
     }
 
@@ -122,27 +190,11 @@ impl KeyRepository for PgKeyRepository {
         rows.into_iter().map(map_key_row).collect()
     }
 
-    async fn deactivate_keys_for_service(
-        &self,
-        service_id: &ServiceId,
-        algo: KeyAlgorithm,
-    ) -> AppResult<()> {
-        KeyQueries::deactivate_keys_for_service(&self.pool, &service_id.0, &format!("{:?}", algo))
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-        Ok(())
-    }
-
-    async fn update_key_status(
+    async fn update_key_status_with_audit(
         &self,
         key_id: &Uuid,
         status: KeyStatus,
-        deprecated_until: Option<DateTime<Utc>>,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<()> {
         let status_str = match status {
             KeyStatus::Active => "Active",
@@ -152,34 +204,19 @@ impl KeyRepository for PgKeyRepository {
             KeyStatus::Compromised => "Compromised",
         };
         let is_active = matches!(status, KeyStatus::Active);
-        let _ = deprecated_until;
-
-        KeyQueries::update_key_status(&self.pool, *key_id, status_str, is_active)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
+        let mut tx = self.pool.begin().await.map_err(database_error)?;
+        KeyQueries::update_key_status_with_audit_tx(
+            &mut tx,
+            *key_id,
+            status_str,
+            is_active,
+            super::audit::to_audit_event(audit),
+        )
+        .await
+        .map_err(database_error)?;
+        tx.commit().await.map_err(database_error)?;
+        self.publish_key_cache_invalidation().await;
         Ok(())
-    }
-
-    async fn compare_and_set_active_to_deprecated(
-        &self,
-        key_id: &Uuid,
-        deprecated_until: DateTime<Utc>,
-    ) -> AppResult<bool> {
-        let _ = deprecated_until;
-        KeyQueries::compare_and_set_active_to_deprecated(&self.pool, *key_id)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })
     }
 
     async fn rotate_active_key(
@@ -188,6 +225,7 @@ impl KeyRepository for PgKeyRepository {
         algorithm: KeyAlgorithm,
         new_key: &crate::domain::keys::models::KeyPairEntity,
         deprecated_until: Option<DateTime<Utc>>,
+        audit: crate::domain::audit::models::AuditLog,
     ) -> AppResult<bool> {
         let old_status = if deprecated_until.is_some() {
             "Deprecated"
@@ -195,7 +233,7 @@ impl KeyRepository for PgKeyRepository {
             "Compromised"
         };
 
-        KeyQueries::rotate_active_key(
+        let rotated = KeyQueries::rotate_active_key(
             &self.pool,
             &service_id.0,
             &format!("{:?}", algorithm),
@@ -205,11 +243,15 @@ impl KeyRepository for PgKeyRepository {
             &new_key.encrypted_private_key.ciphertext,
             &new_key.public_key_pem,
             &format!("{:?}", new_key.purpose),
+            new_key.encrypted_private_key.master_key_version,
+            super::audit::to_audit_event(audit),
         )
         .await
-        .map_err(|err| {
-            AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
-        })
+        .map_err(database_error)?;
+        if rotated {
+            self.publish_key_cache_invalidation().await;
+        }
+        Ok(rotated)
     }
 
     async fn get_deprecated_keys_expired(
@@ -218,12 +260,7 @@ impl KeyRepository for PgKeyRepository {
     ) -> AppResult<Vec<KeyPairEntity>> {
         let rows = KeyQueries::get_deprecated_keys_expired(&self.pool)
             .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
+            .map_err(database_error)?;
 
         let mut out = Vec::new();
         for row in rows {
@@ -272,64 +309,129 @@ impl KeyRepository for PgKeyRepository {
 
         rows.into_iter().map(map_key_row).collect()
     }
+}
 
-    async fn update_encrypted_key(
+impl crate::domain::keys::repository::RewrapRepository for PgKeyRepository {
+    async fn claim_rewrap_job(
         &self,
-        key_id: &Uuid,
-        encrypted: EncryptedPrivateKey,
-    ) -> AppResult<()> {
-        KeyQueries::update_encrypted_key(&self.pool, *key_id, &encrypted.ciphertext)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
-        Ok(())
-    }
-
-    async fn get_keys_needing_rewrap(
-        &self,
-        current_master_version: i32,
-        batch_size: usize,
-    ) -> AppResult<Vec<KeyPairEntity>> {
-        let _ = current_master_version;
-        let rows = KeyQueries::get_keys_needing_rewrap(&self.pool)
-            .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })?;
-
-        let mut out = Vec::new();
-        for row in rows.into_iter().take(batch_size) {
-            out.push(map_key_row(row)?);
+        target_master_version: i32,
+        owner: Uuid,
+        caller_service: &ServiceId,
+        operation_id: Uuid,
+    ) -> AppResult<crate::domain::keys::repository::RewrapJobClaim> {
+        match RewrapQueries::claim_job(
+            &self.pool,
+            target_master_version,
+            owner,
+            &caller_service.0,
+            operation_id,
+            60,
+        )
+        .await
+        .map_err(database_error)?
+        {
+            DbRewrapJobClaim::Acquired {
+                last_key_id,
+                processed_count,
+            } => Ok(crate::domain::keys::repository::RewrapJobClaim::Acquired {
+                last_key_id,
+                processed_count,
+            }),
+            DbRewrapJobClaim::Completed { processed_count } => {
+                Ok(crate::domain::keys::repository::RewrapJobClaim::Completed { processed_count })
+            }
+            DbRewrapJobClaim::Busy => Err(AppError::Conflict(
+                "A rewrap worker already owns this target version".into(),
+            )),
         }
-        Ok(out)
     }
 
-    async fn update_encrypted_keys_batch(
-        &self,
-        updates: Vec<(Uuid, EncryptedPrivateKey, i32)>,
-    ) -> AppResult<usize> {
-        let batch: Vec<(Uuid, Vec<u8>)> = updates
-            .into_iter()
-            .map(|(key_id, encrypted, _)| (key_id, encrypted.ciphertext))
-            .collect();
-
-        KeyQueries::update_encrypted_keys_batch(&self.pool, batch)
+    async fn renew_rewrap_lease(&self, target_master_version: i32, owner: Uuid) -> AppResult<bool> {
+        RewrapQueries::renew_lease(&self.pool, target_master_version, owner, 60)
             .await
-            .map_err(|err| {
-                AppError::database_error_with_source(
-                    format!("Database operation failed: {err}"),
-                    err,
-                )
-            })
+            .map_err(database_error)
     }
+
+    async fn get_rewrap_batch(
+        &self,
+        target_master_version: i32,
+        after_id: Option<Uuid>,
+        limit: usize,
+    ) -> AppResult<Vec<KeyPairEntity>> {
+        let limit = i64::try_from(limit)
+            .map_err(|_| AppError::ValidationError("Rewrap batch size is too large".into()))?;
+        let rows = RewrapQueries::get_batch(&self.pool, target_master_version, after_id, limit)
+            .await
+            .map_err(database_error)?;
+        rows.into_iter().map(map_key_row).collect()
+    }
+
+    async fn commit_rewrap_batch(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+        last_key_id: Uuid,
+        updates: Vec<crate::domain::keys::repository::RewrapKeyUpdate>,
+        audit: crate::domain::audit::models::AuditLog,
+    ) -> AppResult<usize> {
+        let mut db_updates = Vec::with_capacity(updates.len());
+        for update in updates {
+            if update.encrypted.master_key_version != target_master_version {
+                return Err(AppError::ValidationError(
+                    "Rewrap ciphertext was not encrypted by the target master key version".into(),
+                ));
+            }
+            db_updates.push(DbRewrapKeyUpdate {
+                id: update.id,
+                expected_master_key_version: update.expected_master_key_version,
+                expected_ciphertext: update.expected_ciphertext,
+                ciphertext: update.encrypted.ciphertext,
+                master_key_version: update.encrypted.master_key_version,
+            });
+        }
+        let updated = RewrapQueries::commit_batch(
+            &self.pool,
+            target_master_version,
+            owner,
+            60,
+            last_key_id,
+            db_updates,
+            super::audit::to_audit_event(audit),
+        )
+        .await
+        .map_err(database_error)?;
+        if updated > 0 {
+            self.publish_key_cache_invalidation().await;
+        }
+        Ok(updated)
+    }
+
+    async fn finish_or_restart_rewrap(
+        &self,
+        target_master_version: i32,
+        owner: Uuid,
+        audit: crate::domain::audit::models::AuditLog,
+    ) -> AppResult<bool> {
+        RewrapQueries::finish_or_restart(
+            &self.pool,
+            target_master_version,
+            owner,
+            60,
+            super::audit::to_audit_event(audit),
+        )
+        .await
+        .map_err(database_error)
+    }
+
+    async fn release_rewrap_lease(&self, target_master_version: i32, owner: Uuid) -> AppResult<()> {
+        RewrapQueries::release_lease(&self.pool, target_master_version, owner)
+            .await
+            .map_err(database_error)
+    }
+}
+
+fn database_error(err: sqlx::Error) -> AppError {
+    AppError::database_error_with_source(format!("Database operation failed: {err}"), err)
 }
 
 fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
@@ -380,13 +482,40 @@ fn map_key_row(row: KeyDbRow) -> AppResult<KeyPairEntity> {
         algorithm,
         purpose,
         public_key_pem: row.public_key_pem,
-        encrypted_private_key: EncryptedPrivateKey {
+        encrypted_private_key: EncryptedEnvelope {
             ciphertext: row.encrypted_key_data,
-            master_key_version: 0,
+            master_key_version: row.master_key_version,
         },
         version: row.version as u32,
         status,
         created_at: row.created_at,
         expires_at: None,
     })
+}
+
+#[cfg(test)]
+mod master_key_audit_tests {
+    use super::*;
+
+    #[test]
+    fn parses_legacy_and_ceremony_activation_metadata_shapes() {
+        assert_eq!(
+            parse_authoritative_master_key_version(r#"{"key_version":4}"#).unwrap(),
+            4
+        );
+        assert_eq!(
+            parse_authoritative_master_key_version(r#"{"metadata":{"key_version":5}}"#).unwrap(),
+            5
+        );
+    }
+
+    #[test]
+    fn rejects_missing_or_invalid_master_key_version() {
+        assert!(
+            parse_authoritative_master_key_version(r#"{"operation":"MasterKeyActivated"}"#)
+                .is_err()
+        );
+        assert!(parse_authoritative_master_key_version(r#"{"key_version":-1}"#).is_err());
+        assert!(parse_authoritative_master_key_version("not-json").is_err());
+    }
 }

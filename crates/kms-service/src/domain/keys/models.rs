@@ -4,7 +4,7 @@ use std::fmt;
 use uuid::Uuid;
 use zeroize::ZeroizeOnDrop;
 
-pub use crate::domain::crypto::{EncryptedPrivateKey, KeyAlgorithm, KeyPurpose, SecretBytes};
+pub use crate::domain::crypto::{EncryptedEnvelope, KeyAlgorithm, KeyPurpose, SecretBytes};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ServiceId(pub String);
@@ -70,7 +70,7 @@ pub struct KeyPairEntity {
     pub algorithm: KeyAlgorithm,
     pub purpose: KeyPurpose,
     pub public_key_pem: String,
-    pub encrypted_private_key: EncryptedPrivateKey,
+    pub encrypted_private_key: EncryptedEnvelope,
     pub version: u32,
     pub status: KeyStatus,
     pub created_at: DateTime<Utc>,

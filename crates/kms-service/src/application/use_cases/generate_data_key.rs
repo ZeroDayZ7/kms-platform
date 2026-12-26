@@ -14,6 +14,7 @@ use crate::{
     },
     errors::{AppError, AppResult},
 };
+use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 
 #[derive(Debug, Clone)]
 pub struct GenerateDataKeyInput {
@@ -97,7 +98,13 @@ where
 
         let generated = self
             .crypto_service
-            .generate_data_key(input.algorithm)
+            .generate_data_key(
+                input.algorithm,
+                CiphertextContext::new(
+                    EncryptionPurpose::WrappedDek,
+                    format!("service:{}", target_service.0),
+                ),
+            )
             .await?;
 
         self.audit_service

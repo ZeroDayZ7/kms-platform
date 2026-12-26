@@ -43,15 +43,28 @@ pub async fn run_unix_listener(
         tokio::fs::remove_file(&socket_path).await?;
     }
 
-    let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))?;
+    let listener = match UnixListener::bind(&socket_path) {
+        Ok(listener) => listener,
+        Err(error) => {
+            tracing::error!(state = "SOCKET_ERROR", socket_path, %error, "Could not bind vHSM Unix socket");
+            return Err(error.into());
+        }
+    };
+    if let Err(error) =
+        std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))
+    {
+        tracing::error!(state = "SOCKET_ERROR", socket_path, %error, "Could not set vHSM Unix socket permissions");
+        return Err(error.into());
+    }
 
     // Semafor do kontrolowania maksymalnej liczby współbieżnych żądań HSM
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
 
+    let initial_state = state.read().await.lifecycle_state();
     tracing::info!(
-        "vHSM Daemon oczekuje na inicjalizację kluczem na: {}",
-        socket_path
+        state = initial_state.as_str(),
+        socket_path,
+        "vHSM daemon is listening for keyring initialization"
     );
 
     loop {
@@ -95,7 +108,7 @@ pub async fn run_unix_listener(
                     }
 
                     // 3. Odczyt treści żądania z timeoutem
-                    let mut payload = vec![0u8; len];
+                    let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
                     if tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut payload))
                         .await
                         .is_err()
@@ -104,18 +117,38 @@ pub async fn run_unix_listener(
                         return;
                     }
 
+                    let state_before = state_clone.read().await.lifecycle_state();
+
                     // 4. Deserializacja i obsługa żądania
-                    let response = match serde_json::from_slice::<HsmRequest>(&payload) {
-                        Ok(req) => handler::handle_request(req, state_clone).await,
+                    let mut response = match serde_json::from_slice::<HsmRequest>(&payload) {
+                        Ok(req) => handler::handle_request(req, state_clone.clone()).await,
                         Err(err) => kms_core::hsm::protocol::HsmResponse::Error {
                             code: 400,
                             message: format!("Failed to deserialize HSM request: {err}"),
                         },
                     };
 
+                    let state_after = state_clone.read().await.lifecycle_state();
+                    if state_after != state_before {
+                        tracing::info!(
+                            previous_state = state_before.as_str(),
+                            state = state_after.as_str(),
+                            "vHSM lifecycle state changed"
+                        );
+                        if state_after == crate::state::VhsmLifecycleState::Unsealed {
+                            tracing::info!(
+                                "vHSM is ready to serve authorized cryptographic operations"
+                            );
+                        }
+                    }
+
                     // 5. Bezpieczna serializacja odpowiedzi
-                    let res_payload = match serde_json::to_vec(&response) {
-                        Ok(payload) => payload,
+                    let serialized_response = serde_json::to_vec(&response);
+                    // The serialized copy is Zeroizing below; also scrub the original response
+                    // object so a successful decrypt does not leave plaintext in an ordinary Vec.
+                    handler::zeroize_sensitive_response(&mut response);
+                    let res_payload = match serialized_response {
+                        Ok(payload) => zeroize::Zeroizing::new(payload),
                         Err(err) => {
                             tracing::error!("Nie udało się serializować odpowiedzi HSM: {}", err);
                             return;
@@ -133,7 +166,8 @@ pub async fn run_unix_listener(
 
                     // 7. Przygotowanie i wysłanie ramki odpowiedzi
                     let frame_len = res_payload.len() as u32;
-                    let mut frame = Vec::with_capacity(4 + res_payload.len());
+                    let mut frame =
+                        zeroize::Zeroizing::new(Vec::with_capacity(4 + res_payload.len()));
                     frame.extend_from_slice(&frame_len.to_be_bytes());
                     frame.extend_from_slice(&res_payload);
 
@@ -144,7 +178,9 @@ pub async fn run_unix_listener(
                     }
                 });
             }
-            Err(err) => tracing::error!("Błąd gniazda UNIX: {}", err),
+            Err(err) => {
+                tracing::error!(state = "SOCKET_ERROR", %err, "vHSM Unix socket accept failed")
+            }
         }
     }
 }
