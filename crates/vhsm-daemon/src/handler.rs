@@ -3,10 +3,6 @@ use std::sync::Arc;
 
 #[cfg(any(unix, test))]
 mod master_key;
-
-#[cfg(any(unix, test))]
-mod keyring;
-
 #[cfg(any(unix, test))]
 mod ca;
 
@@ -24,6 +20,9 @@ use kms_core::crypto::envelope::ENVELOPE_FORMAT_NAME;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 #[cfg(any(unix, test))]
 use kms_core::keyring_manifest::KeyringManifest;
+
+#[cfg(any(unix, test))]
+use zeroize::Zeroize;
 
 #[cfg(any(unix, test))]
 use crate::crypto;
@@ -421,6 +420,13 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
     }
 }
 
+#[cfg(any(unix, test))]
+pub(super) fn zeroize_sensitive_response(response: &mut HsmResponse) {
+    if let HsmResponse::Decrypted { plaintext, .. } = response {
+        plaintext.zeroize();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ENVELOPE_FORMAT_NAME, handle_request};
@@ -438,6 +444,29 @@ mod tests {
 
     fn test_ciphertext_context() -> CiphertextContext {
         CiphertextContext::new(EncryptionPurpose::ApplicationData, "vhsm-test")
+    }
+
+    #[test]
+    fn decrypted_response_payload_is_scrubbed_after_serialization() {
+        let mut response = HsmResponse::Decrypted {
+            plaintext: b"sensitive plaintext".to_vec(),
+            key_version: 3,
+        };
+        let serialized = serde_json::to_vec(&response).unwrap();
+        let decoded: HsmResponse = serde_json::from_slice(&serialized).unwrap();
+        super::zeroize_sensitive_response(&mut response);
+
+        assert!(matches!(
+            decoded,
+            HsmResponse::Decrypted { plaintext, key_version: 3 }
+                if plaintext == b"sensitive plaintext"
+        ));
+        match response {
+            HsmResponse::Decrypted { plaintext, .. } => {
+                assert!(plaintext.iter().all(|byte| *byte == 0));
+            }
+            _ => unreachable!("response variant remains Decrypted"),
+        }
     }
 
     #[tokio::test]

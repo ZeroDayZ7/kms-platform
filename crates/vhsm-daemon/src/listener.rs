@@ -120,7 +120,7 @@ pub async fn run_unix_listener(
                     let state_before = state_clone.read().await.lifecycle_state();
 
                     // 4. Deserializacja i obsługa żądania
-                    let response = match serde_json::from_slice::<HsmRequest>(&payload) {
+                    let mut response = match serde_json::from_slice::<HsmRequest>(&payload) {
                         Ok(req) => handler::handle_request(req, state_clone.clone()).await,
                         Err(err) => kms_core::hsm::protocol::HsmResponse::Error {
                             code: 400,
@@ -143,7 +143,11 @@ pub async fn run_unix_listener(
                     }
 
                     // 5. Bezpieczna serializacja odpowiedzi
-                    let res_payload = match serde_json::to_vec(&response) {
+                    let serialized_response = serde_json::to_vec(&response);
+                    // The serialized copy is Zeroizing below; also scrub the original response
+                    // object so a successful decrypt does not leave plaintext in an ordinary Vec.
+                    handler::zeroize_sensitive_response(&mut response);
+                    let res_payload = match serialized_response {
                         Ok(payload) => zeroize::Zeroizing::new(payload),
                         Err(err) => {
                             tracing::error!("Nie udało się serializować odpowiedzi HSM: {}", err);
