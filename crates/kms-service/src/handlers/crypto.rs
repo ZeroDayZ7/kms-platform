@@ -52,7 +52,7 @@ pub struct DecryptResponse {
     pub plaintext_b64: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct SignDataRequest {
     pub target_service: String,
     pub algorithm: KeyAlgorithm,

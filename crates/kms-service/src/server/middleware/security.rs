@@ -87,7 +87,7 @@ pub async fn hmac_security_middleware(
         .iter()
         .any(|p| p == path)
     {
-        tracing::debug!(path = %path, "Public endpoint - skipping HMAC verification");
+        tracing::debug!("Public endpoint - skipping HMAC verification");
         let request = Request::from_parts(parts, Body::from(body_bytes));
         return next.run(request).await;
     }

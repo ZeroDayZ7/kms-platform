@@ -51,7 +51,10 @@ pub(super) async fn generate_ceremony(
                     version: 1,
                     threshold,
                     total_shares,
-                    shares,
+                    shares: shares
+                        .into_iter()
+                        .map(|share| (share.index, share.value.to_string()))
+                        .collect(),
                 },
             }
         }
@@ -315,7 +318,10 @@ pub(super) async fn generate_master_key_version(
             version,
             threshold,
             total_shares,
-            shares,
+            shares: shares
+                .into_iter()
+                .map(|share| (share.index, share.value.to_string()))
+                .collect(),
         },
     }
 }

@@ -51,9 +51,9 @@ enum Command {
 async fn main() {
     let cli = Cli::parse();
 
-    if let Err(e) = run_command(cli).await {
-        eprintln!("❌ KRYTYCZNY BŁĄD: {:#}", e);
-        error!(error = ?e, "❌ Fatal application error");
+    if let Err(_error) = run_command(cli).await {
+        eprintln!("❌ KRYTYCZNY BŁĄD: aplikacja nie mogła bezpiecznie się uruchomić.");
+        error!(error_type = "startup", "Fatal application error");
         std::process::exit(1);
     }
 }

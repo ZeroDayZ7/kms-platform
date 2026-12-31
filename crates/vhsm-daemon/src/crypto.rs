@@ -37,7 +37,7 @@ pub fn inspect_key_envelope(envelope: &[u8]) -> Result<EnvelopeMetadata, String>
 }
 
 #[cfg(any(unix, test))]
-pub(crate) type GeneratedMasterKey = (Zeroizing<Vec<u8>>, Vec<(u8, String)>);
+pub(crate) type GeneratedMasterKey = (Zeroizing<Vec<u8>>, Vec<SecretShare>);
 
 #[cfg(any(unix, test))]
 pub(crate) fn generate_and_split_master_key(

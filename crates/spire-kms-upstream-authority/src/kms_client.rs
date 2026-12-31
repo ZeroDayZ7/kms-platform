@@ -28,7 +28,7 @@ pub struct KmsSignResponse {
     pub root_certificate_pem: Option<String>,
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, test))]
 fn checked_kms_frame_length(length: usize) -> anyhow::Result<u32> {
     if length > MAX_KMS_FRAME_SIZE {
         anyhow::bail!("KMS frame exceeds the local IPC limit");

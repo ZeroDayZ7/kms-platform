@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-#[derive(Serialize, Deserialize, Clone, ZeroizeOnDrop)]
+#[derive(Serialize, Deserialize, Clone, Zeroize, ZeroizeOnDrop)]
 pub struct MasterKeyShares {
     pub version: u32,
     pub threshold: u8,
@@ -223,10 +223,14 @@ impl fmt::Debug for HsmResponse {
 
 pub fn zeroize_sensitive_response(response: &mut HsmResponse) {
     match response {
+        HsmResponse::PendingMasterKeyGenerated { shares, .. } => {
+            shares.zeroize();
+        }
         HsmResponse::Decrypted { plaintext, .. } => plaintext.zeroize(),
         HsmResponse::DataKeyGenerated { plaintext_dek, .. } => plaintext_dek.zeroize(),
         HsmResponse::RandomBytesGenerated { random_bytes } => random_bytes.zeroize(),
         HsmResponse::CredentialGenerated { password, .. } => password.zeroize(),
+        HsmResponse::Error { message, .. } => message.zeroize(),
         _ => {}
     }
 }
@@ -239,7 +243,10 @@ pub fn zeroize_sensitive_request(request: &mut HsmRequest) {
 
 #[cfg(test)]
 mod secret_handling_tests {
-    use super::{HsmRequest, HsmResponse, zeroize_sensitive_request, zeroize_sensitive_response};
+    use super::{
+        HsmRequest, HsmResponse, MasterKeyShares, zeroize_sensitive_request,
+        zeroize_sensitive_response,
+    };
     use crate::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 
     #[test]
@@ -297,6 +304,19 @@ mod secret_handling_tests {
                 wrapped_password: Vec::new(),
                 key_version: 1,
             },
+            HsmResponse::PendingMasterKeyGenerated {
+                ceremony_id: uuid::Uuid::nil(),
+                shares: MasterKeyShares {
+                    version: 1,
+                    threshold: 2,
+                    total_shares: 3,
+                    shares: vec![(1, "share-secret".into())],
+                },
+            },
+            HsmResponse::Error {
+                code: 500,
+                message: "diagnostic-secret-marker".into(),
+            },
         ];
 
         for response in &mut responses {
@@ -314,5 +334,14 @@ mod secret_handling_tests {
         assert!(
             matches!(&responses[3], HsmResponse::CredentialGenerated { password, .. } if password.is_empty())
         );
+        assert!(matches!(
+            &responses[4],
+            HsmResponse::PendingMasterKeyGenerated { shares, .. }
+                if shares.shares.is_empty()
+        ));
+        assert!(matches!(
+            &responses[5],
+            HsmResponse::Error { message, .. } if message.is_empty()
+        ));
     }
 }

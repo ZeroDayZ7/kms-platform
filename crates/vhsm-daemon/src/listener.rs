@@ -9,7 +9,7 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use kms_core::hsm::{
-    client::MAX_HSM_FRAME_SIZE,
+    client::{MAX_HSM_FRAME_SIZE, serialize_hsm_message},
     peer::{parse_allowed_uids, peer_uid},
     protocol::{HsmRequest, zeroize_sensitive_response},
 };
@@ -82,6 +82,12 @@ pub async fn run_unix_listener(
                     tracing::warn!(error = %error, "vHSM shutdown signal handler failed");
                 }
                 break;
+            }
+            completed = tasks.join_next(), if !tasks.is_empty() => {
+                if let Some(Err(error)) = completed {
+                    tracing::warn!(error = %error, "vHSM IPC task ended unexpectedly");
+                }
+                continue;
             }
             accepted = listener.accept() => accepted,
         };
@@ -161,26 +167,24 @@ pub async fn run_unix_listener(
                         );
                     }
 
-                    let serialized = serde_json::to_vec(&response);
+                    let serialized_result = serialize_hsm_message(&response);
                     zeroize_sensitive_response(&mut response);
-                    let response = match serialized {
-                        Ok(payload) if payload.len() <= MAX_HSM_FRAME_SIZE => {
-                            zeroize::Zeroizing::new(payload)
-                        }
-                        Ok(_) => {
-                            tracing::error!(peer_uid = uid, "vHSM response exceeds frame limit");
-                            return;
-                        }
+                    let serialized = match serialized_result {
+                        Ok(serialized) => serialized,
                         Err(error) => {
-                            tracing::error!(peer_uid = uid, error = %error, "Could not serialize vHSM response");
+                            tracing::error!(peer_uid = uid, error = %error, "Could not serialize bounded vHSM response");
                             return;
                         }
                     };
+                    if serialized.len() > MAX_HSM_FRAME_SIZE {
+                        tracing::error!(peer_uid = uid, "vHSM response exceeds frame limit");
+                        return;
+                    }
 
-                    let frame_len = (response.len() as u32).to_be_bytes();
-                    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(4 + response.len()));
+                    let frame_len = (serialized.len() as u32).to_be_bytes();
+                    let mut frame = zeroize::Zeroizing::new(Vec::with_capacity(4 + serialized.len()));
                     frame.extend_from_slice(&frame_len);
-                    frame.extend_from_slice(&response);
+                    frame.extend_from_slice(&serialized);
                     match tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame)).await {
                         Ok(Ok(())) => {}
                         Ok(Err(error)) => tracing::warn!(peer_uid = uid, error = %error, "vHSM response write failed"),

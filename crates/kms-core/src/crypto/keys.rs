@@ -54,10 +54,10 @@ pub fn generate_secure_secret(length: usize) -> Result<Zeroizing<Vec<u8>>, KmsEr
         ));
     }
 
-    let mut buffer = vec![0u8; length];
+    let mut buffer = Zeroizing::new(vec![0u8; length]);
     getrandom(&mut buffer).map_err(|e| {
         KmsCoreError::Internal(format!("Failed to generate secure random bytes: {e}"))
     })?;
 
-    Ok(Zeroizing::new(buffer))
+    Ok(buffer)
 }

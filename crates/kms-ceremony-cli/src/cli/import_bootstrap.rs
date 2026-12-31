@@ -7,23 +7,23 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use tokio::fs;
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 const MAX_FILE_SIZE: u64 = 5 * 1024 * 1024; // 5 MiB
 const MAX_CREDENTIALS: usize = 1000;
 const MAX_FIELD_LEN: usize = 1024;
 
 // --- NOWA STRUKTURA DLA TARGET RESOURCES ---
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct TargetResourceRecord {
     pub id: Option<Uuid>,
     pub target_name: String,
     pub target_type: String,
-    pub connection_url: String,
+    pub connection_url: Zeroizing<String>,
     pub default_role: Option<String>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 pub struct BootstrapCredentialRecord {
     pub id: Option<Uuid>,
     pub service_id: String,
@@ -31,11 +31,11 @@ pub struct BootstrapCredentialRecord {
     pub target_db: String,
     pub resource: Option<String>,
     pub username: String,
-    pub password: String,
+    pub password: Zeroizing<String>,
     pub ttl_seconds: Option<u64>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct BootstrapFile {
     pub version: u32,
     #[serde(default)]
@@ -51,7 +51,7 @@ struct PostPayload<'a> {
     credentials: &'a [BootstrapCredentialRecord],
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct ImportBootstrapResponse {
     total_in_file: usize,
     resources_imported: usize,
@@ -72,22 +72,20 @@ pub async fn handle_import_bootstrap(file: PathBuf, service_url: Option<String>)
     }
 
     // 1. Odczytujemy surowe bajty binarne pliku `.enc`
-    let content_bytes = fs::read(&file).await.context("Failed to read file")?;
+    let content_bytes = Zeroizing::new(fs::read(&file).await.context("Failed to read file")?);
 
     // Prompt for passphrase
-    let pass = Password::new()
-        .with_prompt("Passphrase to decrypt bootstrap file")
-        .allow_empty_password(false)
-        .interact()
-        .context("Failed to read passphrase")?;
+    let pass = Zeroizing::new(
+        Password::new()
+            .with_prompt("Passphrase to decrypt bootstrap file")
+            .allow_empty_password(false)
+            .interact()
+            .context("Failed to read passphrase")?,
+    );
 
     // 2. Decrypt only the canonical VKMS envelope expected for bootstrap imports.
     let plaintext = decrypt_bootstrap_envelope(&pass, &content_bytes)
         .map_err(|e| anyhow::anyhow!("bootstrap file authentication failed: {e}"))?;
-
-    // Zeroize passphrase
-    let mut pass_z = Zeroizing::new(pass);
-    pass_z.zeroize();
 
     // 3. Parsujemy odszyfrowany ładunek JSON do struktury BootstrapFile
     let plaintext_z = Zeroizing::new(plaintext);
@@ -146,8 +144,9 @@ pub async fn handle_import_bootstrap(file: PathBuf, service_url: Option<String>)
         target_resources: &bootstrap.target_resources,
         credentials: &bootstrap.credentials,
     };
-    let request_body =
-        serde_json::to_vec(&payload).context("Failed to serialize bootstrap payload")?;
+    let mut request_body = Zeroizing::new(Vec::new());
+    serde_json::to_writer(&mut *request_body, &payload)
+        .context("Failed to serialize bootstrap payload")?;
     let headers = build_signed_request_headers_with_body(&cfg, "POST", path, Some(&request_body))?;
 
     let url = format!("{}{}", cfg.service_url.trim_end_matches('/'), path);
@@ -155,15 +154,14 @@ pub async fn handle_import_bootstrap(file: PathBuf, service_url: Option<String>)
     let req = client
         .post(&url)
         .headers(headers)
-        .body(request_body)
+        .body(request_body.to_vec())
         .build()
         .context("Failed to build request")?;
 
     let resp = client.execute(req).await.context("HTTP request failed")?;
 
     if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        bail!("KMS import failed: {}", body);
+        bail!("KMS import failed with HTTP status {}", resp.status());
     }
 
     let summary: ImportBootstrapResponse = resp

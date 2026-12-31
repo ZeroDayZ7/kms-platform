@@ -152,10 +152,12 @@ fn validate_loaded_root_ca_certificate(
     {
         return Err("Root CA certificate subject does not match the requested CA tag".into());
     }
-    let private_key: [u8; 32] = private_key_bytes
-        .try_into()
-        .map_err(|_| "Invalid Root CA private key length".to_string())?;
-    let signing_key = p256::ecdsa::SigningKey::from_bytes(&private_key)
+    let private_key: zeroize::Zeroizing<[u8; 32]> = zeroize::Zeroizing::new(
+        private_key_bytes
+            .try_into()
+            .map_err(|_| "Invalid Root CA private key length".to_string())?,
+    );
+    let signing_key = p256::ecdsa::SigningKey::from_bytes(private_key.as_ref())
         .map_err(|_| "Invalid Root CA private key scalar".to_string())?;
     if certificate.public_key().subject_public_key.data
         != signing_key

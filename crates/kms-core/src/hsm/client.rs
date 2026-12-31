@@ -4,6 +4,8 @@ use crate::crypto::envelope::CiphertextContext;
 #[cfg(unix)]
 use crate::hsm::protocol::zeroize_sensitive_request;
 use crate::hsm::protocol::{HsmRequest, HsmResponse};
+#[cfg(any(unix, test))]
+use std::io::{self, Write};
 use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
@@ -44,6 +46,54 @@ pub const HSM_SOCKET_DEFAULT_PATH: &str = "/run/vhsm/vhsm.sock";
 
 #[cfg(any(unix, test))]
 pub const MAX_HSM_FRAME_SIZE: usize = 64 * 1024;
+
+#[cfg(any(unix, test))]
+struct BoundedJsonWriter {
+    bytes: Zeroizing<Vec<u8>>,
+    exceeded_limit: bool,
+}
+
+#[cfg(any(unix, test))]
+impl Write for BoundedJsonWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let Some(new_len) = self.bytes.len().checked_add(bytes.len()) else {
+            self.exceeded_limit = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        };
+        if new_len > MAX_HSM_FRAME_SIZE {
+            self.exceeded_limit = true;
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "frame too large",
+            ));
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(any(unix, test))]
+pub fn serialize_hsm_message<T: serde::Serialize>(message: &T) -> HsmResult<Zeroizing<Vec<u8>>> {
+    let mut writer = BoundedJsonWriter {
+        bytes: Zeroizing::new(Vec::new()),
+        exceeded_limit: false,
+    };
+    if let Err(source) = serde_json::to_writer(&mut writer, message) {
+        return if writer.exceeded_limit {
+            Err(HsmClientError::InvalidFrame)
+        } else {
+            Err(HsmClientError::Serialization { source })
+        };
+    }
+    Ok(writer.bytes)
+}
 
 #[cfg(any(unix, test))]
 //#region framed_message
@@ -93,8 +143,7 @@ pub async fn send_hsm_request(
     req: &HsmRequest,
     timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
-    let payload =
-        serde_json::to_vec(req).map_err(|err| HsmClientError::Serialization { source: err })?;
+    let payload = serialize_hsm_message(req)?;
     send_serialized_request(socket_path, payload, timeout).await
 }
 
@@ -104,21 +153,16 @@ pub async fn send_hsm_request_owned(
     mut req: HsmRequest,
     timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
-    let payload = match serde_json::to_vec(&req) {
-        Ok(payload) => payload,
-        Err(source) => {
-            zeroize_sensitive_request(&mut req);
-            return Err(HsmClientError::Serialization { source });
-        }
-    };
+    let payload_result = serialize_hsm_message(&req);
     zeroize_sensitive_request(&mut req);
+    let payload = payload_result?;
     send_serialized_request(socket_path, payload, timeout).await
 }
 
 #[cfg(unix)]
 async fn send_serialized_request(
     socket_path: &str,
-    payload: Vec<u8>,
+    payload: Zeroizing<Vec<u8>>,
     timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
     let timeout = timeout.unwrap_or_else(|| Duration::from_secs(5));
@@ -135,8 +179,7 @@ async fn send_serialized_request(
         .map_err(|_| HsmClientError::Timeout)?
         .map_err(|err| HsmClientError::Io { source: err })?;
 
-    let payload_z = Zeroizing::new(payload);
-    let frame = framed_message(&*payload_z)?;
+    let frame = framed_message(&payload)?;
 
     // Zeroize the frame after writing
     let frame_z = Zeroizing::new(frame);
@@ -152,10 +195,13 @@ async fn send_serialized_request(
     let response: HsmResponse = serde_json::from_slice(&*response_z)
         .map_err(|err| HsmClientError::Serialization { source: err })?;
 
-    match response {
-        HsmResponse::Error { code, .. } => Err(HsmClientError::Remote(format!(
-            "HSM returned error code {code}"
-        ))),
+    let mut response = response;
+    match &response {
+        HsmResponse::Error { code, .. } => {
+            let error = HsmClientError::Remote(format!("HSM returned error code {code}"));
+            crate::hsm::protocol::zeroize_sensitive_response(&mut response);
+            Err(error)
+        }
         _ => Ok(response),
     }
 }
@@ -265,10 +311,13 @@ pub async fn load_root_ca_via_hsm(
 
     match send_hsm_request(socket_path, &req, timeout).await? {
         HsmResponse::MasterKeyInitialized => Ok(()),
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "vHSM load Root CA failed ({code}): {message}"
+        HsmResponse::Error { code, .. } => Err(HsmClientError::Remote(format!(
+            "HSM returned error code {code}"
         ))),
-        _ => Err(HsmClientError::InvalidResponse),
+        mut other => {
+            crate::hsm::protocol::zeroize_sensitive_response(&mut other);
+            Err(HsmClientError::InvalidResponse)
+        }
     }
 }
 
@@ -284,14 +333,19 @@ pub async fn generate_random_bytes_via_hsm(
     match send_hsm_request(socket_path, &req, timeout).await? {
         HsmResponse::RandomBytesGenerated { random_bytes } => {
             if random_bytes.len() != length {
+                let mut response = HsmResponse::RandomBytesGenerated { random_bytes };
+                crate::hsm::protocol::zeroize_sensitive_response(&mut response);
                 return Err(HsmClientError::InvalidResponse);
             }
             Ok(Zeroizing::new(random_bytes))
         }
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "HSM random bytes generation failed ({code}): {message}"
+        HsmResponse::Error { code, .. } => Err(HsmClientError::Remote(format!(
+            "HSM returned error code {code}"
         ))),
-        _other => Err(HsmClientError::InvalidResponse),
+        mut other => {
+            crate::hsm::protocol::zeroize_sensitive_response(&mut other);
+            Err(HsmClientError::InvalidResponse)
+        }
     }
 }
 
@@ -324,10 +378,13 @@ pub async fn generate_root_ca_via_hsm(
             algorithm,
             certificate_pem,
         )),
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "vHSM InitRootCa failed ({code}): {message}"
+        HsmResponse::Error { code, .. } => Err(HsmClientError::Remote(format!(
+            "HSM returned error code {code}"
         ))),
-        _ => Err(HsmClientError::InvalidResponse),
+        mut other => {
+            crate::hsm::protocol::zeroize_sensitive_response(&mut other);
+            Err(HsmClientError::InvalidResponse)
+        }
     }
 }
 
@@ -367,6 +424,38 @@ mod tests {
         assert_eq!(msg.len(), 7);
         assert_eq!(&msg[..4], &[0, 0, 0, 3]);
         assert_eq!(&msg[4..], b"abc");
+    }
+
+    #[test]
+    fn framed_message_accepts_exact_limit_and_rejects_oversize() {
+        assert!(framed_message(&vec![0; MAX_HSM_FRAME_SIZE]).is_ok());
+        assert!(matches!(
+            framed_message(&vec![0; MAX_HSM_FRAME_SIZE + 1]),
+            Err(HsmClientError::InvalidFrame)
+        ));
+    }
+
+    #[test]
+    fn json_serialization_is_bounded_at_the_frame_limit() {
+        let empty_error = serde_json::to_vec(&HsmResponse::Error {
+            code: 400,
+            message: String::new(),
+        })
+        .expect("serialize empty error response");
+        let at_limit = HsmResponse::Error {
+            code: 400,
+            message: "a".repeat(MAX_HSM_FRAME_SIZE - empty_error.len()),
+        };
+        assert!(serialize_hsm_message(&at_limit).is_ok());
+
+        let over_limit = HsmResponse::Error {
+            code: 400,
+            message: "a".repeat(MAX_HSM_FRAME_SIZE),
+        };
+        assert!(matches!(
+            serialize_hsm_message(&over_limit),
+            Err(HsmClientError::InvalidFrame)
+        ));
     }
 
     #[test]

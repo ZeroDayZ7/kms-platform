@@ -17,11 +17,21 @@ pub enum KmsCoreError {
 
 pub type KmsError = KmsCoreError;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct SecretShare {
     pub index: u8,
     /// Hex-encoded payload (lowercase, even-length) representing the share bytes
     pub value: Zeroizing<String>,
+}
+
+impl std::fmt::Debug for SecretShare {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SecretShare")
+            .field("index", &self.index)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 // NOTE: The SSS library returns share strings in its own textual format
@@ -129,17 +139,8 @@ pub fn split_shares(
     secret: &SecretKey,
     shares: u8,
     threshold: u8,
-) -> std::result::Result<Vec<(u8, String)>, KmsError> {
-    let secret_bytes = Zeroizing::new(secret.as_bytes().to_vec());
-    let shared = split_secret(secret_bytes.as_ref(), threshold, shares)?;
-    Ok(shared
-        .into_iter()
-        .map(|share| {
-            // Ensure hex payload is even-length and normalized (we already
-            // produce even-length hex in `split_secret`). Return `(index, hex)`.
-            (share.index, share.value.to_string())
-        })
-        .collect())
+) -> std::result::Result<Vec<SecretShare>, KmsError> {
+    split_secret(secret.as_bytes(), threshold, shares)
 }
 
 //#region combine_shares_legacy
@@ -155,10 +156,10 @@ pub fn combine_shares_legacy(shares: &[(u8, String)]) -> std::result::Result<Sec
         })
         .collect();
     let recovered_bytes = combine_shares(&secret_shares)?;
-    let mut key_arr = [0u8; KEY_SIZE];
+    let mut key_arr = Zeroizing::new([0u8; KEY_SIZE]);
     key_arr.copy_from_slice(&recovered_bytes);
 
-    Ok(SecretKey::from_bytes(key_arr))
+    Ok(SecretKey::from_bytes(*key_arr))
 }
 
 #[cfg(test)]
@@ -174,11 +175,9 @@ mod tests {
 
         let shares = split_shares(&master, total, threshold).expect("split failed");
         // pick first `threshold` shares and pass to legacy combiner
-        let taken: Vec<(u8, String)> = shares.into_iter().take(threshold as usize).collect();
+        let recovered = combine_shares(&shares[..threshold as usize]).expect("combine failed");
 
-        let recovered = combine_shares_legacy(&taken).expect("combine failed");
-
-        assert_eq!(master.as_bytes(), recovered.as_bytes());
+        assert_eq!(master.as_bytes(), recovered.as_slice());
     }
 
     // Note: detailed parsing/normalization tests removed because the SSS
@@ -201,4 +200,16 @@ fn secret_share_value_zeroizes() {
     // zeroize and ensure it has been cleared
     s.value.zeroize();
     assert!(s.value.as_str().is_empty());
+}
+
+#[test]
+fn secret_share_debug_output_redacts_value() {
+    let share = SecretShare {
+        index: 1,
+        value: Zeroizing::new("share-secret-marker".to_string()),
+    };
+
+    let formatted = format!("{share:?}");
+    assert!(formatted.contains("REDACTED"));
+    assert!(!formatted.contains("share-secret-marker"));
 }
