@@ -395,7 +395,6 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
                             "Activation was committed; audit remains pending for retry: {error:#}"
                         );
                     } else {
-                        authorize_keyring(&socket_path, &manifest).await?;
                         let _ = fs::remove_file(shares_dir.join("keyring-activation.json")).await;
                     }
                 }
@@ -434,7 +433,6 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
                             "Active keyring is healthy, but audit registration remains pending: {error:#}"
                         );
                     } else {
-                        authorize_keyring(&socket_path, &manifest).await?;
                         let _ = fs::remove_file(shares_dir.join("keyring-activation.json")).await;
                     }
                 }
@@ -558,7 +556,6 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
                             "Activation committed; audit registration deferred to KMS startup reconciliation: {error:#}"
                         );
                     } else {
-                        authorize_keyring(&socket_path, &manifest).await?;
                         let _ = fs::remove_file(shares_dir.join("keyring-activation.json")).await;
                     }
                     println!(
@@ -579,31 +576,14 @@ pub async fn handle_activate_master_key(socket_path: String, shares_dir: PathBuf
     }
 }
 
-async fn authorize_keyring(socket_path: &str, manifest: &KeyringManifest) -> Result<()> {
-    match send_hsm_request(
-        socket_path,
-        &HsmRequest::AuthorizeKeyringOperations {
-            manifest: manifest.clone(),
-        },
-        None,
-    )
-    .await?
-    {
-        HsmResponse::KeyringOperationsAuthorized => Ok(()),
-        HsmResponse::Error { code, message } => {
-            bail!("vHSM refused to authorize audited keyring [{code}]: {message}")
-        }
-        _ => bail!("Unexpected vHSM response while authorizing keyring operations"),
-    }
-}
-
 #[derive(Serialize)]
-struct ActivationAuditRequest {
+struct ActivationAuditRequest<'a> {
     operation: &'static str,
     ceremony_id: uuid::Uuid,
     algorithm: &'static str,
     status: &'static str,
     metadata: serde_json::Value,
+    keyring_manifest: &'a KeyringManifest,
 }
 
 async fn record_activation_audit(
@@ -617,6 +597,7 @@ async fn record_activation_audit(
         ceremony_id,
         algorithm: "AES-256-GCM",
         status: "SUCCESS",
+        keyring_manifest: manifest,
         metadata: serde_json::json!({
             "keyring_id": manifest.keyring_id,
             "manifest_generation": manifest.generation,
@@ -820,5 +801,22 @@ mod generation_tests {
         assert_eq!(unchanged_manifest.generation, original.generation);
         assert_eq!(unchanged_manifest.keyring_id, original.keyring_id);
         assert_eq!(unchanged_manifest.versions, original.versions);
+    }
+
+    #[test]
+    fn activation_audit_request_carries_manifest_without_share_material() {
+        let manifest = manifest(12);
+        let request = ActivationAuditRequest {
+            operation: "MasterKeyActivated",
+            ceremony_id: uuid::Uuid::nil(),
+            algorithm: "AES-256-GCM",
+            status: "SUCCESS",
+            metadata: serde_json::json!({"key_version": 7}),
+            keyring_manifest: &manifest,
+        };
+
+        let value = serde_json::to_value(request).unwrap();
+        assert_eq!(value["keyring_manifest"]["generation"], 12);
+        assert!(value["keyring_manifest"].get("shares").is_none());
     }
 }

@@ -6,6 +6,9 @@ services:
       context: .
       dockerfile: Dockerfile.dev
     container_name: kms_service_dev
+    user: "10001:10001"
+    group_add:
+      - "10005"
     command: bash -c "mkdir -p /run/kms /run/spire && /usr/local/cargo/bin/cargo run -p kms-service -- serve"
     ports:
       - "127.0.0.1:8081:8080"
@@ -32,6 +35,11 @@ services:
       - DATABASE__USER=${DATABASE__USER:-kms_app_user}
       - DATABASE__PASSWORD_FILE=/run/secrets/kms_app_db_pass
       - KMS_GRPC_SOCKET=/run/kms/kms.sock
+      - KMS_SPIRE_ALLOWED_UIDS=10006
+      - VHSM_SERVER_UID=10003
+      - VHSM_SERVER_GID=10005
+      - CARGO_HOME=/cargo
+      - CARGO_TARGET_DIR=/app/target
       - KMS_CA_TAG=root
       - KMS_KEYRING_MANIFEST_PATH=/app/out/shares/keyring.json
     env_file:
@@ -40,8 +48,8 @@ services:
       - kms_app_db_pass
     volumes:
       - .:/app
-      - cargo_cache:/usr/local/cargo/registry
-      - target_cache:/app/target
+      - kms_cargo_cache:/cargo
+      - kms_target_cache:/app/target
       - vhsm_sockets:/run/vhsm
       - kms_sockets:/run/kms
       - spire_sockets:/run/spire
@@ -54,6 +62,8 @@ services:
         condition: service_healthy
       vhsm-daemon:
         condition: service_healthy
+      dev-build-cache-init:
+        condition: service_completed_successfully
 
 volumes:
   kms_sockets:

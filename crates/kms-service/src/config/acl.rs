@@ -318,5 +318,19 @@ mod tests {
         assert!(!acl.is_crypto_allowed(&docs, &other_resource, CryptoOperation::Encrypt));
         assert!(!acl.is_crypto_allowed(&identity, &driver_license, CryptoOperation::Decrypt));
     }
+
+    #[test]
+    fn ceremony_cli_crypto_grants_are_limited_to_its_own_target() {
+        let parsed: AclFile =
+            toml::from_str(include_str!("../../config/services_acl.toml")).unwrap();
+        let acl = parsed.acl.compile();
+        let cli = ServiceId("kms-cli".into());
+        let other = ServiceId("unconfigured-target".into());
+
+        assert!(acl.is_crypto_allowed(&cli, &cli, CryptoOperation::Encrypt));
+        assert!(acl.is_crypto_allowed(&cli, &cli, CryptoOperation::Decrypt));
+        assert!(!acl.is_crypto_allowed(&cli, &other, CryptoOperation::Encrypt));
+        assert!(!acl.is_crypto_allowed(&cli, &other, CryptoOperation::Decrypt));
+    }
 }
 // endregion

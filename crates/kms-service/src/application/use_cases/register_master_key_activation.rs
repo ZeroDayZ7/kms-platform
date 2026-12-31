@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use uuid::Uuid;
@@ -33,6 +34,7 @@ pub struct RegisterMasterKeyActivationInput {
     pub caller_service: ServiceId,
     pub ceremony_id: Uuid,
     pub details: MasterKeyActivationDetails,
+    pub keyring_manifest: KeyringManifest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,25 +48,34 @@ pub trait MasterKeyActivationNotifier: Send + Sync {
     async fn invalidate_after_activation(&self, ceremony_id: Uuid);
 }
 
-pub struct RegisterMasterKeyActivationUseCase<R, C, N> {
+#[async_trait]
+pub trait KeyringAuthorization: Send + Sync {
+    async fn verify_current_manifest(&self, manifest: &KeyringManifest) -> AppResult<()>;
+    async fn authorize_operations(&self, manifest: &KeyringManifest) -> AppResult<()>;
+}
+
+pub struct RegisterMasterKeyActivationUseCase<R, C, N, H> {
     repository: Arc<R>,
     audit_service: Arc<AuditService<R>>,
     crypto_service: Arc<C>,
     notifier: Arc<N>,
+    keyring_authorization: Arc<H>,
     acl: Arc<CompiledAcl>,
 }
 
-impl<R, C, N> RegisterMasterKeyActivationUseCase<R, C, N>
+impl<R, C, N, H> RegisterMasterKeyActivationUseCase<R, C, N, H>
 where
     R: AuditRepository + AuditCommandRepository,
     C: KmsCryptoService,
     N: MasterKeyActivationNotifier,
+    H: KeyringAuthorization,
 {
     pub fn new(
         repository: Arc<R>,
         audit_service: Arc<AuditService<R>>,
         crypto_service: Arc<C>,
         notifier: Arc<N>,
+        keyring_authorization: Arc<H>,
         acl: Arc<CompiledAcl>,
     ) -> Self {
         Self {
@@ -72,6 +83,7 @@ where
             audit_service,
             crypto_service,
             notifier,
+            keyring_authorization,
             acl,
         }
     }
@@ -139,6 +151,24 @@ where
                 "Master Key activation state mismatch".into(),
             ));
         }
+        let active_entries: Vec<_> = input
+            .keyring_manifest
+            .versions
+            .iter()
+            .filter(|version| version.key_status == MasterKeyStatus::Active)
+            .collect();
+        if input.keyring_manifest.active_version != Some(active_master_key_version as u32)
+            || active_entries.len() != 1
+            || active_entries[0].key_version != active_master_key_version as u32
+            || active_entries[0].ceremony_id != input.ceremony_id
+        {
+            return Err(AppError::Conflict(
+                "Master Key activation manifest does not match the loaded keyring".into(),
+            ));
+        }
+        self.keyring_authorization
+            .verify_current_manifest(&input.keyring_manifest)
+            .await?;
 
         let metadata = serde_json::to_string(&input.details)
             .map_err(|_| AppError::SerializationError("Invalid ceremony payload".into()))?;
@@ -158,6 +188,12 @@ where
             .invalidate_after_activation(input.ceremony_id)
             .await;
 
+        // Persist the ACL-authorized activation audit before enabling cryptographic operations.
+        // A retry after an HSM failure is idempotent and retries authorization.
+        self.keyring_authorization
+            .authorize_operations(&input.keyring_manifest)
+            .await?;
+
         Ok(RegisterMasterKeyActivationOutput {
             ceremony_id: input.ceremony_id,
             already_recorded,
@@ -173,7 +209,10 @@ mod tests {
         audit::repository::MasterKeyActivationRecord,
         crypto::{EncryptedEnvelope, GeneratedDataKey, GeneratedRootCa, KeyAlgorithm, RawKeyPair},
     };
-    use kms_core::crypto::envelope::CiphertextContext;
+    use kms_core::{
+        crypto::envelope::CiphertextContext,
+        keyring_manifest::{ManifestIntegrity, MasterKeyVersionMetadata},
+    };
     use std::sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -275,11 +314,61 @@ mod tests {
         }
     }
 
+    struct RecordingKeyringAuthorization {
+        repository: Arc<MemoryAuditRepository>,
+        verifications: AtomicUsize,
+        authorizations: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl KeyringAuthorization for RecordingKeyringAuthorization {
+        async fn verify_current_manifest(&self, manifest: &KeyringManifest) -> AppResult<()> {
+            assert!(manifest.integrity.is_some());
+            self.verifications.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn authorize_operations(&self, _: &KeyringManifest) -> AppResult<()> {
+            assert!(!self.repository.activations.lock().unwrap().is_empty());
+            self.authorizations.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    fn manifest(ceremony_id: Uuid, version: u32) -> KeyringManifest {
+        KeyringManifest {
+            format_version: 1,
+            keyring_id: Uuid::nil(),
+            generation: 1,
+            active_version: Some(version),
+            versions: vec![MasterKeyVersionMetadata {
+                key_version: version,
+                algorithm_id: "AES-256-GCM".into(),
+                key_purpose: "master_key".into(),
+                key_status: MasterKeyStatus::Active,
+                parameters: Default::default(),
+                ceremony_id,
+                threshold: 2,
+                total_shares: 3,
+                wrapped_key_format: "VKMS-v3".into(),
+            }],
+            integrity: Some(ManifestIntegrity {
+                algorithm_id: "HMAC-SHA-256".into(),
+                signer_key_version: version,
+                tag: "test-manifest-tag".into(),
+            }),
+        }
+    }
+
     fn use_case(
         repository: Arc<MemoryAuditRepository>,
         allowed: bool,
-    ) -> RegisterMasterKeyActivationUseCase<MemoryAuditRepository, FixedCrypto, RecordingNotifier>
-    {
+    ) -> RegisterMasterKeyActivationUseCase<
+        MemoryAuditRepository,
+        FixedCrypto,
+        RecordingNotifier,
+        RecordingKeyringAuthorization,
+    > {
         let mut acl = CompiledAcl::default();
         if allowed {
             acl.actions.insert(
@@ -289,12 +378,17 @@ mod tests {
         }
         let audit_service = Arc::new(AuditService::new(repository.clone()));
         RegisterMasterKeyActivationUseCase::new(
-            repository,
+            repository.clone(),
             audit_service,
             Arc::new(FixedCrypto {
                 master_key_version: 7,
             }),
             Arc::new(RecordingNotifier::default()),
+            Arc::new(RecordingKeyringAuthorization {
+                repository: repository.clone(),
+                verifications: AtomicUsize::new(0),
+                authorizations: AtomicUsize::new(0),
+            }),
             Arc::new(acl),
         )
     }
@@ -310,6 +404,7 @@ mod tests {
                 status: Some("SUCCESS".into()),
                 metadata: Some(serde_json::json!({"key_version": key_version})),
             },
+            keyring_manifest: manifest(ceremony_id, key_version as u32),
         }
     }
 
@@ -334,6 +429,21 @@ mod tests {
         let use_case = use_case(repository.clone(), true);
         assert!(matches!(
             use_case.execute(input(Uuid::now_v7(), 8)).await,
+            Err(AppError::Conflict(_))
+        ));
+        assert!(repository.activations.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn activation_rejects_manifest_for_a_different_ceremony_before_audit() {
+        let repository = Arc::new(MemoryAuditRepository::default());
+        let use_case = use_case(repository.clone(), true);
+        let ceremony_id = Uuid::now_v7();
+        let mut request = input(ceremony_id, 7);
+        request.keyring_manifest.versions[0].ceremony_id = Uuid::now_v7();
+
+        assert!(matches!(
+            use_case.execute(request).await,
             Err(AppError::Conflict(_))
         ));
         assert!(repository.activations.lock().unwrap().is_empty());
@@ -392,6 +502,11 @@ mod tests {
                 master_key_version: 7,
             }),
             notifier.clone(),
+            Arc::new(RecordingKeyringAuthorization {
+                repository: repository.clone(),
+                verifications: AtomicUsize::new(0),
+                authorizations: AtomicUsize::new(0),
+            }),
             Arc::new(acl),
         );
         let ceremony_id = Uuid::now_v7();
@@ -429,6 +544,11 @@ mod tests {
                 master_key_version: 7,
             }),
             notifier.clone(),
+            Arc::new(RecordingKeyringAuthorization {
+                repository: Arc::new(MemoryAuditRepository::default()),
+                verifications: AtomicUsize::new(0),
+                authorizations: AtomicUsize::new(0),
+            }),
             Arc::new(acl),
         );
 

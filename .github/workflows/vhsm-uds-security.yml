@@ -1,0 +1,29 @@
+name: vHSM UDS security tests
+
+on:
+  pull_request:
+    paths:
+      - "crates/kms-core/src/hsm/**"
+      - "crates/vhsm-daemon/src/**"
+      - "crates/vhsm-daemon/Cargo.toml"
+      - ".github/workflows/vhsm-uds-security.yml"
+  push:
+    paths:
+      - "crates/kms-core/src/hsm/**"
+      - "crates/vhsm-daemon/src/**"
+      - "crates/vhsm-daemon/Cargo.toml"
+      - ".github/workflows/vhsm-uds-security.yml"
+
+jobs:
+  linux-uds-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test kernel peer credentials
+        run: cargo test -p kms-core --lib hsm::peer::tests
+      - name: Test vHSM UDS authorization and socket permissions
+        run: cargo test -p vhsm-daemon --bin vhsm-daemon listener::security_tests
+      - name: Test operation role separation
+        run: cargo test -p vhsm-daemon --bin vhsm-daemon handler::tests::ipc_roles_separate_runtime_crypto_from_lifecycle_and_authorization

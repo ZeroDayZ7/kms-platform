@@ -236,8 +236,12 @@ pub fn zeroize_sensitive_response(response: &mut HsmResponse) {
 }
 
 pub fn zeroize_sensitive_request(request: &mut HsmRequest) {
-    if let HsmRequest::Encrypt { plaintext, .. } = request {
-        plaintext.zeroize();
+    match request {
+        HsmRequest::Encrypt { plaintext, .. } => plaintext.zeroize(),
+        HsmRequest::LoadMasterKeyring { versions, .. }
+        | HsmRequest::ActivateMasterKeyVersion { versions, .. } => versions.zeroize(),
+        HsmRequest::VerifyPendingMasterKeyShares { shares, .. } => shares.zeroize(),
+        _ => {}
     }
 }
 

@@ -7,6 +7,7 @@ use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
 use crate::{
+    application::use_cases::KeyringAuthorization,
     domain::crypto::{
         EncryptedEnvelope, GeneratedDataKey, GeneratedRootCa, KeyAlgorithm,
         KmsCryptoService as KmsCryptoServiceTrait, RawKeyPair, SecretBytes,
@@ -15,6 +16,7 @@ use crate::{
     infrastructure::crypto::vhsm_client::VhsmClient,
 };
 use kms_core::crypto::envelope::CiphertextContext;
+use kms_core::keyring_manifest::KeyringManifest;
 
 pub struct VhsmCryptoService {
     client: Arc<VhsmClient>,
@@ -42,6 +44,17 @@ impl VhsmCryptoService {
     ) -> AppResult<Zeroizing<Vec<u8>>> {
         let plaintext = self.client.decrypt(ciphertext, context).await?;
         Ok(plaintext)
+    }
+}
+
+#[async_trait::async_trait]
+impl KeyringAuthorization for VhsmCryptoService {
+    async fn verify_current_manifest(&self, manifest: &KeyringManifest) -> AppResult<()> {
+        self.client.verify_current_keyring_manifest(manifest).await
+    }
+
+    async fn authorize_operations(&self, manifest: &KeyringManifest) -> AppResult<()> {
+        self.client.authorize_keyring_operations(manifest).await
     }
 }
 

@@ -126,7 +126,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                     anyhow::bail!("KMS UDS peer authentication requires Linux SO_PEERCRED");
                 }
                 use kms_core::hsm::peer::{parse_allowed_uids, peer_uid};
-                use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+                use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
                 use std::path::Path;
                 use tokio::net::UnixListener;
                 use tokio::sync::Semaphore;
@@ -144,7 +144,15 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                     tokio::fs::create_dir_all(parent).await.with_context(|| {
                         format!("Failed to create KMS socket directory {}", parent.display())
                     })?;
-                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o770))
+                    let metadata = std::fs::symlink_metadata(parent)?;
+                    if !metadata.file_type().is_dir()
+                        || metadata.uid() != unsafe { libc::geteuid() }
+                    {
+                        anyhow::bail!(
+                            "KMS socket directory must be a real directory owned by the KMS UID"
+                        );
+                    }
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o710))
                         .with_context(|| {
                             format!("Failed to secure KMS socket directory {}", parent.display())
                         })?;
@@ -168,7 +176,8 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
                 match UnixListener::bind(&socket_path) {
                     Ok(listener) => {
-                        // Only the KMS app group (GID 10001) may invoke the SPIRE signing bridge.
+                        // The peer UID allow-list and socket group restrict SPIRE access; the
+                        // socket directory itself is not writable by socket clients.
                         std::fs::set_permissions(
                             &socket_path,
                             std::fs::Permissions::from_mode(0o660),

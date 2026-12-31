@@ -6,4 +6,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
+RUN groupadd -g 10001 kmsgroup && \
+    groupadd -g 10002 operatorgroup && \
+    groupadd -g 10003 vhsmgroup && \
+    groupadd -g 10005 vhsmclients && \
+    useradd -u 10001 -g kmsgroup -s /usr/sbin/nologin -M kmsuser && \
+    useradd -u 10002 -g operatorgroup -s /usr/sbin/nologin -M kmsoperator && \
+    useradd -u 10003 -g vhsmgroup -s /usr/sbin/nologin -M vhsmuser
+
 WORKDIR /app

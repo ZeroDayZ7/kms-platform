@@ -23,6 +23,8 @@ pub enum HsmClientError {
     InvalidFrame,
     #[error("HSM response was invalid")]
     InvalidResponse,
+    #[error("HSM peer identity could not be verified")]
+    PeerAuthentication,
     #[error("serializing HSM request failed")]
     Serialization {
         #[source]
@@ -166,6 +168,8 @@ async fn send_serialized_request(
     timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
     let timeout = timeout.unwrap_or_else(|| Duration::from_secs(5));
+    let expected_server = crate::hsm::peer::expected_server_identity_from_env()
+        .map_err(|_| HsmClientError::PeerAuthentication)?;
 
     let socket = socket_path.trim();
     let path = if socket.is_empty() {
@@ -178,6 +182,11 @@ async fn send_serialized_request(
         .await
         .map_err(|_| HsmClientError::Timeout)?
         .map_err(|err| HsmClientError::Io { source: err })?;
+
+    let actual_server = crate::hsm::peer::peer_credentials(&stream)
+        .map_err(|_| HsmClientError::PeerAuthentication)?;
+    crate::hsm::peer::verify_peer_identity(actual_server, expected_server)
+        .map_err(|_| HsmClientError::PeerAuthentication)?;
 
     let frame = framed_message(&payload)?;
 

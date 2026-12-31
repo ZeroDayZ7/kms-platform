@@ -525,7 +525,32 @@ fn validate_manifest_transition(
 }
 
 #[cfg(any(unix, test))]
-pub async fn handle_request(mut request: HsmRequest, state: Arc<RwLock<VhsmState>>) -> HsmResponse {
+pub async fn handle_authenticated_request(
+    request: HsmRequest,
+    state: Arc<RwLock<VhsmState>>,
+    role: kms_core::hsm::peer::HsmPeerRole,
+) -> HsmResponse {
+    let role = match role {
+        kms_core::hsm::peer::HsmPeerRole::Kms => DispatchRole::Kms,
+        kms_core::hsm::peer::HsmPeerRole::Operator => DispatchRole::Operator,
+    };
+    handle_request_for_role(request, state, role).await
+}
+
+#[cfg(any(unix, test))]
+async fn handle_request_for_role(
+    mut request: HsmRequest,
+    state: Arc<RwLock<VhsmState>>,
+    role: DispatchRole,
+) -> HsmResponse {
+    if !request_allowed_for_role(&request, role) {
+        kms_core::hsm::protocol::zeroize_sensitive_request(&mut request);
+        return HsmResponse::Error {
+            code: 403,
+            message: "vHSM operation is not permitted for this IPC peer role".into(),
+        };
+    }
+
     let is_pre_authorization_request = matches!(
         &request,
         HsmRequest::Ping
@@ -617,14 +642,69 @@ pub async fn handle_request(mut request: HsmRequest, state: Arc<RwLock<VhsmState
     }
 }
 
+#[cfg(any(unix, test))]
+#[derive(Clone, Copy)]
+enum DispatchRole {
+    Kms,
+    Operator,
+    #[cfg(test)]
+    Test,
+}
+
+#[cfg(any(unix, test))]
+fn request_allowed_for_role(request: &HsmRequest, role: DispatchRole) -> bool {
+    match role {
+        DispatchRole::Kms => matches!(
+            request,
+            HsmRequest::Ping
+                | HsmRequest::Status
+                | HsmRequest::VerifyCurrentKeyringManifest { .. }
+                | HsmRequest::AuthorizeKeyringOperations { .. }
+                | HsmRequest::GenerateKek { .. }
+                | HsmRequest::GenerateDataKey { .. }
+                | HsmRequest::GenerateRandomBytes { .. }
+                | HsmRequest::GenerateCredential { .. }
+                | HsmRequest::InitRootCa { .. }
+                | HsmRequest::LoadRootCa { .. }
+                | HsmRequest::SignIntermediateCa { .. }
+                | HsmRequest::Encrypt { .. }
+                | HsmRequest::Decrypt { .. }
+        ),
+        DispatchRole::Operator => matches!(
+            request,
+            HsmRequest::Ping
+                | HsmRequest::Status
+                | HsmRequest::GenerateCeremony { .. }
+                | HsmRequest::LoadMasterKeyring { .. }
+                | HsmRequest::VerifyPendingMasterKeyShares { .. }
+                | HsmRequest::AuthenticateKeyringManifest { .. }
+                | HsmRequest::CommitPendingMasterKeyManifest { .. }
+                | HsmRequest::CancelUncommittedPendingMasterKey { .. }
+                | HsmRequest::ActivateMasterKeyVersion { .. }
+                | HsmRequest::FinalizeMasterKeyActivation { .. }
+                | HsmRequest::CancelPreparedMasterKeyActivation { .. }
+                | HsmRequest::VerifyCurrentKeyringManifest { .. }
+                | HsmRequest::GenerateMasterKeyVersion { .. }
+        ),
+        #[cfg(test)]
+        DispatchRole::Test => true,
+    }
+}
+
+#[cfg(test)]
+pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) -> HsmResponse {
+    handle_request_for_role(request, state, DispatchRole::Test).await
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ENVELOPE_FORMAT_NAME, handle_request};
+    use super::{ENVELOPE_FORMAT_NAME, handle_authenticated_request, handle_request};
     use crate::handler::BASE64_STANDARD;
     use crate::handler::crypto;
     use crate::state::VhsmState;
     use base64::Engine;
     use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
+    use kms_core::hsm::peer::HsmPeerRole;
     use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
     use kms_core::keyring_manifest::{KeyringManifest, MasterKeyStatus, MasterKeyVersionMetadata};
     use std::collections::BTreeMap;
@@ -648,6 +728,65 @@ mod tests {
             .expect("CSR key generation")
             .serialize_request_der()
             .expect("CSR serialization")
+    }
+
+    #[tokio::test]
+    async fn ipc_roles_separate_runtime_crypto_from_lifecycle_and_authorization() {
+        let state = Arc::new(RwLock::new(VhsmState::new()));
+        assert!(matches!(
+            handle_authenticated_request(HsmRequest::Ping, Arc::clone(&state), HsmPeerRole::Kms)
+                .await,
+            HsmResponse::Pong
+        ));
+        assert!(matches!(
+            handle_authenticated_request(
+                HsmRequest::GenerateCeremony {
+                    threshold: 2,
+                    total_shares: 3,
+                },
+                Arc::clone(&state),
+                HsmPeerRole::Kms,
+            )
+            .await,
+            HsmResponse::Error { code: 403, .. }
+        ));
+        assert!(state.read().await.pending_master_keys.is_empty());
+        assert!(matches!(
+            handle_authenticated_request(
+                HsmRequest::AuthorizeKeyringOperations {
+                    manifest: KeyringManifest {
+                        format_version: 1,
+                        keyring_id: uuid::Uuid::nil(),
+                        generation: 0,
+                        active_version: None,
+                        versions: Vec::new(),
+                        integrity: None,
+                    },
+                },
+                Arc::clone(&state),
+                HsmPeerRole::Operator,
+            )
+            .await,
+            HsmResponse::Error { code: 403, .. }
+        ));
+        assert!(matches!(
+            handle_authenticated_request(
+                HsmRequest::Decrypt {
+                    key_id: "master_key".into(),
+                    key_version: None,
+                    context: CiphertextContext::new(
+                        EncryptionPurpose::ApplicationData,
+                        "operator-test",
+                    ),
+                    ciphertext: Vec::new(),
+                },
+                Arc::clone(&state),
+                HsmPeerRole::Operator,
+            )
+            .await,
+            HsmResponse::Error { code: 403, .. }
+        ));
+        assert!(!state.read().await.initialized);
     }
 
     fn csr_requesting_ca_capability() -> Vec<u8> {

@@ -20,8 +20,13 @@ RUN cargo build --release -p kms-ceremony-cli -p kms-service -p kms-migrate -p v
 
 # STAGE 4: Base Runtime
 FROM debian:bookworm-slim AS runtime-base
-RUN groupadd -g 10001 appgroup && \
-    useradd -u 10001 -g appgroup -s /sbin/nologin -M appuser
+RUN groupadd -g 10001 kmsgroup && \
+    groupadd -g 10002 operatorgroup && \
+    groupadd -g 10003 vhsmgroup && \
+    groupadd -g 10005 vhsmclients && \
+    useradd -u 10001 -g kmsgroup -G vhsmclients -s /sbin/nologin -M kmsuser && \
+    useradd -u 10002 -g operatorgroup -G vhsmclients -s /sbin/nologin -M kmsoperator && \
+    useradd -u 10003 -g vhsmgroup -G vhsmclients -s /sbin/nologin -M vhsmuser
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     tzdata \
@@ -37,11 +42,11 @@ FROM runtime-base AS vhsm-daemon
 COPY --from=builder /app/target/release/vhsm-daemon /app/vhsm-daemon
 COPY --from=builder /app/target/release/hsm_probe /app/hsm_probe
 RUN mkdir -p /run/vhsm && \
-    chown -R appuser:appgroup /run/vhsm && \
-    chmod 770 /run/vhsm
-RUN chown -R appuser:appgroup /app
-USER appuser:appgroup
-ENV RUST_LOG=info APP_ENVIRONMENT=production
+    chown -R vhsmuser:vhsmgroup /run/vhsm && \
+    chmod 711 /run/vhsm
+RUN chown -R vhsmuser:vhsmgroup /app
+USER vhsmuser:vhsmclients
+ENV RUST_LOG=info APP_ENVIRONMENT=production VHSM_SOCKET_GID=10005 VHSM_KMS_CLIENT_UID=10001 VHSM_KMS_CLIENT_GID=10001 VHSM_OPERATOR_CLIENT_UID=10002 VHSM_OPERATOR_CLIENT_GID=10002
 ENTRYPOINT ["/app/vhsm-daemon"]
 
 # ------------------------------------------------------------------------------
@@ -50,9 +55,9 @@ ENTRYPOINT ["/app/vhsm-daemon"]
 FROM runtime-base AS kms-service
 COPY --from=builder /app/target/release/kms-service /app/kms-service
 RUN mkdir -p /app/config /app/ceremony && \
-    chown -R appuser:appgroup /app
-USER appuser:appgroup
-ENV RUST_LOG=info APP_ENVIRONMENT=production
+    chown -R kmsuser:kmsgroup /app
+USER kmsuser:kmsgroup
+ENV RUST_LOG=info APP_ENVIRONMENT=production VHSM_SERVER_UID=10003 VHSM_SERVER_GID=10005 KMS_SPIRE_ALLOWED_UIDS=10006
 EXPOSE 8080
 ENTRYPOINT ["/app/kms-service"]
 
@@ -62,9 +67,9 @@ ENTRYPOINT ["/app/kms-service"]
 FROM runtime-base AS kms-ceremony-cli
 COPY --from=builder /app/target/release/kms-ceremony-cli /app/kms-ceremony-cli
 RUN mkdir -p /app/ceremony && \
-    chown -R appuser:appgroup /app
-USER appuser:appgroup
-ENV RUST_LOG=info
+    chown -R kmsoperator:operatorgroup /app
+USER kmsoperator:operatorgroup
+ENV RUST_LOG=info VHSM_SERVER_UID=10003 VHSM_SERVER_GID=10005
 ENTRYPOINT ["/app/kms-ceremony-cli"]
 
 # ------------------------------------------------------------------------------
@@ -73,7 +78,7 @@ ENTRYPOINT ["/app/kms-ceremony-cli"]
 FROM runtime-base AS kms-migrate
 COPY --from=builder /app/target/release/kms-migrate /app/kms-migrate
 COPY --from=builder /app/crates/kms-migrate/migrations /app/migrations
-RUN chown -R appuser:appgroup /app
-USER appuser:appgroup
+RUN chown -R kmsuser:kmsgroup /app
+USER kmsuser:kmsgroup
 ENV RUST_LOG=info
 ENTRYPOINT ["/app/kms-migrate"]

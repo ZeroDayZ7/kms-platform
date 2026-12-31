@@ -66,22 +66,63 @@ services:
         condition: service_healthy
 
   # region vhsm-daemon
+  vhsm-socket-init:
+    image: alpine:3.20
+    user: "0:0"
+    command:
+      [
+        "sh",
+        "-c",
+        "mkdir -p /run/vhsm && chown 10003:10003 /run/vhsm && chmod 0711 /run/vhsm",
+      ]
+    volumes:
+      - vhsm_sockets:/run/vhsm
+
+  dev-build-cache-init:
+    image: alpine:3.20
+    user: "0:0"
+    command: >-
+      sh -c "chown 10001:10001 /cache/kms-cargo /cache/kms-target &&
+      chown 10003:10003 /cache/vhsm-cargo /cache/vhsm-target &&
+      chown 10002:10002 /cache/operator-cargo /cache/operator-target /cache/operator-data"
+    volumes:
+      - kms_cargo_cache:/cache/kms-cargo
+      - kms_target_cache:/cache/kms-target
+      - vhsm_cargo_cache:/cache/vhsm-cargo
+      - vhsm_target_cache:/cache/vhsm-target
+      - operator_cargo_cache:/cache/operator-cargo
+      - operator_target_cache:/cache/operator-target
+      - kms_ceremony_data:/cache/operator-data
+
   vhsm-daemon:
     build:
       context: .
       dockerfile: Dockerfile.dev
     container_name: vhsm_daemon
+    user: "10003:10005"
     entrypoint: []
     command: cargo run -p vhsm-daemon --bin vhsm-daemon
     environment:
       - RUST_LOG=${LOG__LEVEL:-debug}
       - LOG__FORMAT=${LOG__FORMAT:-pretty}
       - CRYPTO__HSM_SOCKET_PATH=/run/vhsm/vhsm.sock
+      - VHSM_SOCKET_GID=10005
+      - VHSM_KMS_CLIENT_UID=10001
+      - VHSM_KMS_CLIENT_GID=10001
+      - VHSM_OPERATOR_CLIENT_UID=10002
+      - VHSM_OPERATOR_CLIENT_GID=10002
+      - CARGO_HOME=/cargo
+      - CARGO_TARGET_DIR=/app/target
     volumes:
       - .:/app
-      - cargo_cache:/usr/local/cargo/registry
-      - target_cache:/app/target
+      - vhsm_cargo_cache:/cargo
+      - vhsm_target_cache:/app/target
       - vhsm_sockets:/run/vhsm
+    depends_on:
+      vhsm-socket-init:
+        condition: service_completed_successfully
+      dev-build-cache-init:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD-SHELL", "test -S /run/vhsm/vhsm.sock"]
       interval: 2s
@@ -96,6 +137,9 @@ services:
       context: .
       dockerfile: Dockerfile.dev
     container_name: kms_ceremony_cli
+    user: "10002:10002"
+    group_add:
+      - "10005"
     entrypoint: []
     # stdin_open: true
     # tty: true
@@ -103,13 +147,17 @@ services:
       - RUST_LOG=${RUST_LOG:-debug}
       - VHSM__SOCKET_PATH=/run/vhsm/vhsm.sock
       - CRYPTO__HSM_SOCKET_PATH=/run/vhsm/vhsm.sock
+      - VHSM_SERVER_UID=10003
+      - VHSM_SERVER_GID=10005
+      - CARGO_HOME=/cargo
+      - CARGO_TARGET_DIR=/app/target
       - KMS_CLI__SERVICE_ID=kms-cli
       - "KMS_CLI__SECRET=${ACL__SERVICES__KMS_CLI__SECRET:?Set ACL__SERVICES__KMS_CLI__SECRET in .env}"
       - KMS_CLI__SERVICE_URL=http://kms-service:8080
     volumes:
       - .:/app
-      - cargo_cache:/usr/local/cargo/registry
-      - target_cache:/app/target
+      - operator_cargo_cache:/cargo
+      - operator_target_cache:/app/target
       - kms_ceremony_data:/app/ceremony
       - vhsm_sockets:/run/vhsm
       - ./out:/app/out
@@ -118,6 +166,8 @@ services:
     depends_on:
       vhsm-daemon:
         condition: service_healthy
+      dev-build-cache-init:
+        condition: service_completed_successfully
 # region volumes
 volumes:
   postgres_data:
@@ -129,6 +179,18 @@ volumes:
   cargo_cache:
     driver: local
   target_cache:
+    driver: local
+  kms_cargo_cache:
+    driver: local
+  kms_target_cache:
+    driver: local
+  vhsm_cargo_cache:
+    driver: local
+  vhsm_target_cache:
+    driver: local
+  operator_cargo_cache:
+    driver: local
+  operator_target_cache:
     driver: local
   kms_sockets:
     name: kms_sockets

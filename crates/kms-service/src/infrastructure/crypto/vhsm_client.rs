@@ -1,13 +1,12 @@
 use crate::errors::{AppError, AppResult};
 use kms_core::crypto::envelope::CiphertextContext;
 use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use kms_core::keyring_manifest::KeyringManifest;
 use zeroize::Zeroizing;
 
-/// vHSM boundary is a local Unix domain socket trust boundary. The socket path is not an
-/// authenticated channel; it relies on filesystem permissions and process confinement. We keep
-/// this boundary explicit here to avoid accidentally treating the socket as a remote network
-/// trust boundary or embedding caller identity into the protocol before cryptographic
-/// authentication is established.
+/// The vHSM boundary uses a local Unix domain socket. Linux kernel peer credentials are checked
+/// on both ends and the daemon applies operation permissions from the authenticated UID/GID role;
+/// no caller identity is trusted from the serialized request payload.
 #[allow(dead_code)]
 #[derive(Clone)]
 pub struct VhsmClient {
@@ -120,6 +119,49 @@ impl VhsmClient {
             mut unexpected => {
                 kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
                 Err(AppError::crypto_error("Unexpected vHSM status response"))
+            }
+        }
+    }
+
+    pub async fn verify_current_keyring_manifest(
+        &self,
+        manifest: &KeyringManifest,
+    ) -> AppResult<()> {
+        match self
+            .send_request(HsmRequest::VerifyCurrentKeyringManifest {
+                manifest: manifest.clone(),
+            })
+            .await?
+        {
+            HsmResponse::KeyringManifestVerified => Ok(()),
+            HsmResponse::Error { .. } => Err(AppError::crypto_error(
+                "vHSM rejected the current keyring manifest",
+            )),
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error(
+                    "Unexpected vHSM keyring verification response",
+                ))
+            }
+        }
+    }
+
+    pub async fn authorize_keyring_operations(&self, manifest: &KeyringManifest) -> AppResult<()> {
+        match self
+            .send_request(HsmRequest::AuthorizeKeyringOperations {
+                manifest: manifest.clone(),
+            })
+            .await?
+        {
+            HsmResponse::KeyringOperationsAuthorized => Ok(()),
+            HsmResponse::Error { .. } => {
+                Err(AppError::crypto_error("vHSM refused keyring authorization"))
+            }
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error(
+                    "Unexpected vHSM keyring authorization response",
+                ))
             }
         }
     }

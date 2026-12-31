@@ -51,6 +51,7 @@ pub type ConcreteRegisterMasterKeyActivationUseCase = RegisterMasterKeyActivatio
     PgAuditRepository,
     VhsmCryptoService,
     KeyCacheActivationNotifier,
+    VhsmCryptoService,
 >;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -495,6 +496,7 @@ impl AppState {
                 audit_service.clone(),
                 crypto_service.clone(),
                 activation_notifier,
+                crypto_service.clone(),
                 compiled_acl,
             ));
 

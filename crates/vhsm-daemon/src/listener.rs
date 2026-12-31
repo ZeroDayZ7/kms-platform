@@ -1,5 +1,5 @@
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
@@ -10,7 +10,7 @@ use std::time::Duration;
 #[cfg(unix)]
 use kms_core::hsm::{
     client::{MAX_HSM_FRAME_SIZE, serialize_hsm_message},
-    peer::{parse_allowed_uids, peer_uid},
+    peer::{HsmPeerPolicy, HsmPeerRole, PeerCredentials, PeerIdentity, peer_credentials},
     protocol::{HsmRequest, zeroize_sensitive_response},
 };
 #[cfg(unix)]
@@ -40,10 +40,15 @@ pub async fn run_unix_listener(
     }
     let socket_path = std::env::var("CRYPTO__HSM_SOCKET_PATH")
         .unwrap_or_else(|_| "/run/vhsm/vhsm.sock".to_string());
+    let policy = HsmPeerPolicy::from_env().map_err(std::io::Error::other)?;
+    let socket_gid = std::env::var("VHSM_SOCKET_GID")
+        .map_err(|_| std::io::Error::other("Required setting VHSM_SOCKET_GID is missing"))?
+        .parse::<u32>()
+        .map_err(|_| std::io::Error::other("Required setting VHSM_SOCKET_GID is invalid"))?;
 
     if let Some(parent) = Path::new(&socket_path).parent() {
         tokio::fs::create_dir_all(parent).await?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o770))?;
+        secure_socket_directory(parent)?;
     }
     if Path::new(&socket_path).exists() {
         let metadata = std::fs::symlink_metadata(&socket_path)?;
@@ -56,20 +61,14 @@ pub async fn run_unix_listener(
     }
 
     let listener = UnixListener::bind(&socket_path)?;
-    std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o660))?;
-    let allowed_uids = parse_allowed_uids(
-        std::env::var("VHSM_ALLOWED_CLIENT_UIDS").ok().as_deref(),
-        // SAFETY: geteuid has no preconditions and returns the process effective UID.
-        unsafe { libc::geteuid() },
-    )
-    .map_err(std::io::Error::other)?;
+    secure_socket_file(Path::new(&socket_path), socket_gid)?;
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS));
 
     let initial_state = state.read().await.lifecycle_state();
     tracing::info!(
         state = initial_state.as_str(),
         socket_path,
-        "vHSM daemon is listening for keyring initialization"
+        "vHSM daemon is listening with separate KMS and operator peer roles"
     );
 
     let mut tasks = JoinSet::new();
@@ -93,12 +92,8 @@ pub async fn run_unix_listener(
         };
         match accepted {
             Ok((mut stream, _)) => {
-                let uid = match peer_uid(&stream) {
-                    Ok(uid) if allowed_uids.contains(&uid) => uid,
-                    Ok(uid) => {
-                        tracing::warn!(peer_uid = uid, "Rejected unauthorized vHSM socket peer");
-                        continue;
-                    }
+                let (peer, role) = match authenticate_peer(&stream, &policy) {
+                    Ok(peer) => peer,
                     Err(error) => {
                         tracing::warn!(error = %error, "Could not authenticate vHSM socket peer; rejecting connection");
                         continue;
@@ -109,7 +104,8 @@ pub async fn run_unix_listener(
                     Ok(permit) => permit,
                     Err(_) => {
                         tracing::warn!(
-                            peer_uid = uid,
+                            peer_uid = peer.uid,
+                            peer_gid = peer.gid,
                             "Rejected vHSM peer: concurrency limit reached"
                         );
                         continue;
@@ -122,36 +118,41 @@ pub async fn run_unix_listener(
                     match tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut len_buf)).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            tracing::warn!(peer_uid = uid, error = %error, "vHSM frame header read failed");
+                            tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, error = %error, "vHSM frame header read failed");
                             return;
                         }
                         Err(_) => {
-                            tracing::warn!(peer_uid = uid, "vHSM frame header read timed out");
+                            tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, "vHSM frame header read timed out");
                             return;
                         }
                     }
 
                     let len = u32::from_be_bytes(len_buf) as usize;
                     if len > MAX_HSM_FRAME_SIZE {
-                        tracing::warn!(peer_uid = uid, len, "Rejected oversized vHSM request");
+                        tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, len, "Rejected oversized vHSM request");
                         return;
                     }
                     let mut payload = zeroize::Zeroizing::new(vec![0u8; len]);
                     match tokio::time::timeout(IO_TIMEOUT, stream.read_exact(&mut payload)).await {
                         Ok(Ok(_)) => {}
                         Ok(Err(error)) => {
-                            tracing::warn!(peer_uid = uid, error = %error, "vHSM request body read failed");
+                            tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, error = %error, "vHSM request body read failed");
                             return;
                         }
                         Err(_) => {
-                            tracing::warn!(peer_uid = uid, "vHSM request body read timed out");
+                            tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, "vHSM request body read timed out");
                             return;
                         }
                     }
 
                     let state_before = state.read().await.lifecycle_state();
                     let mut response = match serde_json::from_slice::<HsmRequest>(&payload) {
-                        Ok(request) => handler::handle_request(request, Arc::clone(&state)).await,
+                        Ok(request) => handler::handle_authenticated_request(
+                            request,
+                            Arc::clone(&state),
+                            role,
+                        )
+                        .await,
                         Err(_) => kms_core::hsm::protocol::HsmResponse::Error {
                             code: 400,
                             message: "Invalid HSM request".into(),
@@ -160,7 +161,9 @@ pub async fn run_unix_listener(
                     let state_after = state.read().await.lifecycle_state();
                     if state_after != state_before {
                         tracing::info!(
-                            peer_uid = uid,
+                            peer_uid = peer.uid,
+                            peer_gid = peer.gid,
+                            peer_role = ?role,
                             previous_state = state_before.as_str(),
                             state = state_after.as_str(),
                             "vHSM lifecycle state changed"
@@ -172,12 +175,12 @@ pub async fn run_unix_listener(
                     let serialized = match serialized_result {
                         Ok(serialized) => serialized,
                         Err(error) => {
-                            tracing::error!(peer_uid = uid, error = %error, "Could not serialize bounded vHSM response");
+                            tracing::error!(peer_uid = peer.uid, peer_gid = peer.gid, error = %error, "Could not serialize bounded vHSM response");
                             return;
                         }
                     };
                     if serialized.len() > MAX_HSM_FRAME_SIZE {
-                        tracing::error!(peer_uid = uid, "vHSM response exceeds frame limit");
+                        tracing::error!(peer_uid = peer.uid, peer_gid = peer.gid, "vHSM response exceeds frame limit");
                         return;
                     }
 
@@ -187,8 +190,8 @@ pub async fn run_unix_listener(
                     frame.extend_from_slice(&serialized);
                     match tokio::time::timeout(IO_TIMEOUT, stream.write_all(&frame)).await {
                         Ok(Ok(())) => {}
-                        Ok(Err(error)) => tracing::warn!(peer_uid = uid, error = %error, "vHSM response write failed"),
-                        Err(_) => tracing::warn!(peer_uid = uid, "vHSM response write timed out"),
+                        Ok(Err(error)) => tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, error = %error, "vHSM response write failed"),
+                        Err(_) => tracing::warn!(peer_uid = peer.uid, peer_gid = peer.gid, "vHSM response write timed out"),
                     }
                 });
             }
@@ -214,4 +217,299 @@ pub async fn run_unix_listener(
     state.write().await.zeroize_key();
     tracing::info!("vHSM key state was zeroized during graceful shutdown");
     Ok(())
+}
+
+#[cfg(unix)]
+fn secure_socket_directory(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_dir() || metadata.uid() != unsafe { libc::geteuid() } {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "vHSM socket directory must be a real directory owned by the daemon UID",
+        ));
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o711))
+}
+
+#[cfg(unix)]
+fn secure_socket_file(path: &Path, socket_gid: u32) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let metadata = std::fs::symlink_metadata(path)?;
+    if !metadata.file_type().is_socket() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "vHSM IPC endpoint is not a Unix socket",
+        ));
+    }
+    let path_c = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "socket path contains NUL")
+    })?;
+    // SAFETY: path_c is NUL-terminated and points to the socket created above. The daemon
+    // retains its effective UID and is configured as a member of the shared socket group.
+    if unsafe { libc::chown(path_c.as_ptr(), libc::geteuid(), socket_gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+    let secured = std::fs::symlink_metadata(path)?;
+    if secured.uid() != unsafe { libc::geteuid() }
+        || secured.gid() != socket_gid
+        || secured.mode() & 0o777 != 0o660
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "vHSM socket ownership or mode does not match the configured policy",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn authenticate_peer(
+    stream: &tokio::net::UnixStream,
+    policy: &HsmPeerPolicy,
+) -> std::io::Result<(PeerCredentials, HsmPeerRole)> {
+    let credentials = peer_credentials(stream)?;
+    let role = policy
+        .role_for(credentials.identity())
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::PermissionDenied, "peer denied"))?;
+    Ok((credentials, role))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod security_tests {
+    use super::{authenticate_peer, secure_socket_directory, secure_socket_file};
+    use crate::{handler, state::VhsmState};
+    use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
+    use kms_core::hsm::peer::{HsmPeerPolicy, HsmPeerRole, PeerIdentity, peer_credentials};
+    use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::net::{UnixListener, UnixStream};
+
+    #[tokio::test]
+    async fn real_uds_peer_credentials_enforce_uid_and_gid_role_identity() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let socket_path = temp.path().join("vhsm.sock");
+        let listener = UnixListener::bind(&socket_path).expect("bind test socket");
+        let client = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect test socket");
+        let (server, _) = listener.accept().await.expect("accept test peer");
+        let actual = peer_credentials(&server).expect("kernel peer credentials");
+        let policy = HsmPeerPolicy::new(
+            PeerIdentity {
+                uid: actual.uid,
+                gid: actual.gid,
+            },
+            PeerIdentity {
+                uid: actual.uid.wrapping_add(1),
+                gid: actual.gid,
+            },
+        )
+        .expect("distinct configured identities");
+        let (_, role) = authenticate_peer(&server, &policy).unwrap();
+        assert_eq!(role, HsmPeerRole::Kms);
+        let state = std::sync::Arc::new(tokio::sync::RwLock::new(VhsmState::new()));
+        assert!(matches!(
+            handler::handle_authenticated_request(
+                HsmRequest::Status,
+                std::sync::Arc::clone(&state),
+                role,
+            )
+            .await,
+            HsmResponse::StatusInfo { .. }
+        ));
+        assert!(matches!(
+            handler::handle_authenticated_request(
+                HsmRequest::GenerateCeremony {
+                    threshold: 2,
+                    total_shares: 3,
+                },
+                std::sync::Arc::clone(&state),
+                role,
+            )
+            .await,
+            HsmResponse::Error { code: 403, message }
+                if message.contains("not permitted")
+        ));
+        assert!(state.read().await.pending_master_keys.is_empty());
+
+        let spoofed_request: HsmRequest = serde_json::from_slice(
+            br#"{"GenerateCeremony":{"threshold":2,"total_shares":3,"peer_uid":10001,"peer_role":"Kms"}}"#,
+        )
+        .expect("protocol ignores untrusted extra fields");
+        assert!(matches!(
+            handler::handle_authenticated_request(
+                spoofed_request,
+                std::sync::Arc::clone(&state),
+                role,
+            )
+            .await,
+            HsmResponse::Error { code: 403, message }
+                if message.contains("not permitted")
+        ));
+
+        {
+            let mut guard = state.write().await;
+            guard.initialized = true;
+            guard.active_key_version = 1;
+            guard.master_key = Some(zeroize::Zeroizing::new(vec![0x42; 32]));
+        }
+        let context = CiphertextContext::new(EncryptionPurpose::ApplicationData, "uds-test");
+        let ciphertext = match handler::handle_authenticated_request(
+            HsmRequest::Encrypt {
+                key_id: "master_key".into(),
+                key_version: None,
+                context: context.clone(),
+                plaintext: b"runtime-ciphertext-test".to_vec(),
+            },
+            std::sync::Arc::clone(&state),
+            role,
+        )
+        .await
+        {
+            HsmResponse::Encrypted { ciphertext, .. } => ciphertext,
+            other => panic!("KMS Encrypt should succeed after unseal: {other:?}"),
+        };
+        assert!(matches!(
+            handler::handle_authenticated_request(
+                HsmRequest::Decrypt {
+                    key_id: "master_key".into(),
+                    key_version: None,
+                    context,
+                    ciphertext,
+                },
+                std::sync::Arc::clone(&state),
+                role,
+            )
+            .await,
+            HsmResponse::Decrypted { plaintext, .. }
+                if plaintext == b"runtime-ciphertext-test"
+        ));
+        drop(server);
+        drop(client);
+
+        let client = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect UID test");
+        let (server, _) = listener.accept().await.expect("accept UID test");
+        let other_uid = actual.uid.wrapping_add(1);
+        let policy = HsmPeerPolicy::new(
+            PeerIdentity {
+                uid: other_uid,
+                gid: actual.gid,
+            },
+            PeerIdentity {
+                uid: other_uid.wrapping_add(1),
+                gid: actual.gid,
+            },
+        )
+        .expect("distinct UIDs");
+        assert_eq!(
+            authenticate_peer(&server, &policy).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        drop(server);
+        drop(client);
+
+        let client = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect GID test");
+        let (server, _) = listener.accept().await.expect("accept GID test");
+        let other_gid = actual.gid.wrapping_add(1);
+        let policy = HsmPeerPolicy::new(
+            PeerIdentity {
+                uid: actual.uid,
+                gid: other_gid,
+            },
+            PeerIdentity {
+                uid: actual.uid.wrapping_add(1),
+                gid: other_gid,
+            },
+        )
+        .expect("distinct UIDs");
+        assert_eq!(
+            authenticate_peer(&server, &policy).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        let actual_again = peer_credentials(&server).expect("kernel credentials");
+        assert_eq!(policy.role_for(actual_again.identity()), None);
+        drop(server);
+        drop(client);
+
+        let client = UnixStream::connect(&socket_path)
+            .await
+            .expect("connect operator test");
+        let (server, _) = listener.accept().await.expect("accept operator test");
+        let actual = peer_credentials(&server).expect("kernel credentials");
+        let policy = HsmPeerPolicy::new(
+            PeerIdentity {
+                uid: actual.uid.wrapping_add(1),
+                gid: actual.gid,
+            },
+            PeerIdentity {
+                uid: actual.uid,
+                gid: actual.gid,
+            },
+        )
+        .expect("distinct configured identities");
+        let (_, role) = authenticate_peer(&server, &policy).expect("operator role");
+        assert_eq!(role, HsmPeerRole::Operator);
+        let operator_state = std::sync::Arc::new(tokio::sync::RwLock::new(VhsmState::new()));
+        assert!(matches!(
+            handler::handle_authenticated_request(
+                HsmRequest::GenerateCeremony {
+                    threshold: 2,
+                    total_shares: 3,
+                },
+                std::sync::Arc::clone(&operator_state),
+                role,
+            )
+            .await,
+            HsmResponse::PendingMasterKeyGenerated { .. }
+        ));
+        let response = handler::handle_authenticated_request(
+            HsmRequest::GenerateKek {
+                algorithm: "AES256GCM".into(),
+            },
+            std::sync::Arc::clone(&operator_state),
+            role,
+        )
+        .await;
+        assert!(matches!(
+            response,
+            HsmResponse::Error { code: 403, message }
+                if message.contains("not permitted")
+        ));
+        assert!(!operator_state.read().await.initialized);
+    }
+
+    #[test]
+    fn socket_permissions_and_group_are_reapplied_after_recreation() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let directory = temp.path();
+        secure_socket_directory(directory).expect("secure socket directory");
+        let socket_path = directory.join("vhsm.sock");
+        let expected_gid = unsafe { libc::getegid() };
+
+        for _ in 0..2 {
+            let listener = UnixListener::bind(&socket_path).expect("bind socket");
+            secure_socket_file(&socket_path, expected_gid).expect("secure socket file");
+            let metadata = std::fs::symlink_metadata(&socket_path).expect("socket metadata");
+            assert_eq!(metadata.mode() & 0o777, 0o660);
+            assert_eq!(metadata.gid(), expected_gid);
+            std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o666))
+                .expect("simulate loose mode");
+            secure_socket_file(&socket_path, expected_gid).expect("restore socket policy");
+            assert_eq!(
+                std::fs::symlink_metadata(&socket_path)
+                    .expect("secured metadata")
+                    .mode()
+                    & 0o777,
+                0o660
+            );
+            drop(listener);
+            std::fs::remove_file(&socket_path).expect("remove socket for restart");
+        }
+    }
 }

@@ -24,3 +24,6 @@ zeroize = { workspace = true }
 x509-parser = { workspace = true }
 yasna = { workspace = true }
 
+[dev-dependencies]
+tempfile = { workspace = true }
+

@@ -6,6 +6,7 @@ use crate::application::use_cases::{MasterKeyActivationDetails, RegisterMasterKe
 use crate::errors::AppError;
 use crate::server::extractors::authenticated_service::AuthenticatedService;
 use crate::server::state::AppState;
+use kms_core::keyring_manifest::KeyringManifest;
 
 #[derive(Deserialize, Serialize)]
 pub struct CeremonyRequest {
@@ -14,6 +15,7 @@ pub struct CeremonyRequest {
     pub algorithm: Option<String>,
     pub status: Option<String>,
     pub metadata: Option<serde_json::Value>,
+    pub keyring_manifest: KeyringManifest,
 }
 
 pub async fn register_ceremony_handler(
@@ -36,6 +38,7 @@ pub async fn register_ceremony_handler(
             caller_service: caller,
             ceremony_id,
             details,
+            keyring_manifest: payload.keyring_manifest,
         })
         .await
         .map_err(map_activation_error)?;
