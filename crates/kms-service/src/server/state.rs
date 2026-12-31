@@ -274,6 +274,7 @@ pub struct AppState {
     pub db: PgPool,
     pub redis_manager: Option<Arc<RedisManager>>,
     pub key_repo: Arc<PgKeyRepository>,
+    pub root_ca_repo: Arc<PgRootCaRepository>,
     pub audit_service: Arc<AuditService<PgAuditRepository>>,
     pub credential_repository: Arc<PgCredentialProvisioningRepository>,
     pub crypto_service: Arc<VhsmCryptoService>,
@@ -483,7 +484,7 @@ impl AppState {
             compiled_acl.clone(),
         ));
         let load_root_ca_use_case = Arc::new(LoadRootCaUseCase::new(
-            root_ca_repo,
+            root_ca_repo.clone(),
             audit_service.clone(),
             crypto_service.clone(),
             compiled_acl.clone(),
@@ -520,6 +521,7 @@ impl AppState {
             db: pg_pool,
             redis_manager,
             key_repo,
+            root_ca_repo,
             audit_service,
             credential_repository,
             crypto_service,

@@ -1237,7 +1237,7 @@ impl RootCaQueries {
         ca_tag: &str,
     ) -> Result<Option<RootCaRow>, sqlx::Error> {
         sqlx::query_as::<_, RootCaRow>(
-            "SELECT id, ca_tag, algorithm, public_key, encrypted_private_key, kek_id, kek_version, certificate_pem, serial_number, status, created_at, expires_at FROM root_cas WHERE ca_tag = $1 AND UPPER(status) = 'ACTIVE' AND (expires_at IS NULL OR expires_at > NOW()) LIMIT 1",
+            "SELECT id, ca_tag, algorithm, public_key, encrypted_private_key, kek_id, kek_version, certificate_pem, serial_number, status, created_at, expires_at FROM root_cas WHERE ca_tag = $1 AND UPPER(status) = 'ACTIVE' AND expires_at > NOW() LIMIT 1",
         )
         .bind(ca_tag)
         .fetch_optional(pool)

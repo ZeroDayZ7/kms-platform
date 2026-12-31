@@ -91,7 +91,7 @@ pub enum HsmRequest {
     InitRootCa {
         ca_tag: String,
         common_name: String,
-        validity_days: u32,
+        not_after_unix: i64,
         algorithm: String,
     },
     /// Load an encrypted Root CA private key into vHSM RAM (after unseal). The encrypted blob
@@ -99,12 +99,14 @@ pub enum HsmRequest {
     LoadRootCa {
         ca_tag: String,
         encrypted_private_key: Vec<u8>,
+        certificate_pem: String,
     },
     /// Sign an intermediate CSR using a loaded Root CA identified by `ca_tag`.
     SignIntermediateCa {
         ca_tag: String,
         csr_pem: String,
-        validity_days: u32,
+        root_certificate_pem: String,
+        validity_seconds: u32,
     },
     /// Sign arbitrary TBS bytes with a loaded CA key inside vHSM. The signature bytes
     /// are returned. This is an internal operation used by KMS when the TBS is

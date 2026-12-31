@@ -128,9 +128,16 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         })
     }
 
-    async fn generate_root_ca(&self, ca_tag: &str, algorithm: &str) -> AppResult<GeneratedRootCa> {
+    async fn generate_root_ca(
+        &self,
+        ca_tag: &str,
+        algorithm: &str,
+        not_after_unix: i64,
+    ) -> AppResult<GeneratedRootCa> {
         let (encrypted_private_key, public_key, master_key_version, algorithm, certificate_pem) =
-            self.client.generate_root_ca(ca_tag, algorithm).await?;
+            self.client
+                .generate_root_ca(ca_tag, algorithm, not_after_unix)
+                .await?;
         Ok(GeneratedRootCa {
             encrypted_private_key: encrypted_private_key.to_vec(),
             public_key: public_key.to_vec(),
@@ -140,9 +147,14 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         })
     }
 
-    async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()> {
+    async fn load_root_ca(
+        &self,
+        ca_tag: &str,
+        encrypted_private_key: &[u8],
+        certificate_pem: &str,
+    ) -> AppResult<()> {
         self.client
-            .load_root_ca(ca_tag, encrypted_private_key)
+            .load_root_ca(ca_tag, encrypted_private_key, certificate_pem)
             .await
     }
 

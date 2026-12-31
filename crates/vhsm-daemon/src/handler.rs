@@ -2,9 +2,11 @@
 use std::sync::Arc;
 
 #[cfg(any(unix, test))]
-mod master_key;
-#[cfg(any(unix, test))]
 mod ca;
+#[cfg(any(unix, test))]
+mod keyring;
+#[cfg(any(unix, test))]
+mod master_key;
 
 #[cfg(any(unix, test))]
 mod crypto_ops;
@@ -42,34 +44,44 @@ use x509_parser::prelude::FromDer;
 // --- Minimal helpers for PEM/DER and cert building without external x509 crates ---
 #[cfg(any(unix, test))]
 fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
-    match pem::parse(pem) {
-        Ok(block) => Ok(block.contents().to_vec()),
-        Err(e) => Err(format!("PEM parse error: {}", e)),
+    let mut blocks = pem::parse_many(pem).map_err(|error| format!("PEM parse error: {error}"))?;
+    if blocks.len() != 1 {
+        return Err("Expected exactly one PEM block".into());
     }
+    Ok(blocks.remove(0).into_contents())
 }
 
 #[cfg(any(unix, test))]
 fn build_root_ca_certificate_pem(
-    _ca_tag: &str,
-    common_name: &str,
-    validity_days: u32,
+    ca_tag: &str,
+    _common_name: &str,
+    not_after_unix: i64,
 ) -> Result<(Vec<u8>, Vec<u8>, String), String> {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
     use p256::pkcs8::DecodePrivateKey;
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa,
+        KeyUsagePurpose,
     };
 
-    let mut params = CertificateParams::new(vec![common_name.to_string()]);
+    let expected_cn = format!("kms-root-ca-{ca_tag}");
+    let mut params = CertificateParams::new(vec![expected_cn.clone()]);
     params.alg = &rcgen::PKCS_ECDSA_P256_SHA256;
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
-    params.not_before = time::OffsetDateTime::now_utc() - time::Duration::days(1);
-    params.not_after = params.not_before + time::Duration::days(validity_days as i64);
-    params.serial_number = Some(rand::random::<u64>());
+    params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+    let now = time::OffsetDateTime::now_utc();
+    let not_after = time::OffsetDateTime::from_unix_timestamp(not_after_unix)
+        .map_err(|err| format!("Invalid Root CA expiration timestamp: {err}"))?;
+    if not_after <= now {
+        return Err("Root CA expiration must be in the future".into());
+    }
+    params.not_before = now - time::Duration::hours(1);
+    params.not_after = not_after;
+    params.serial_number = Some(rand::random::<u64>().max(1));
     params.distinguished_name = DistinguishedName::new();
     params
         .distinguished_name
-        .push(DnType::CommonName, common_name.to_string());
+        .push(DnType::CommonName, expected_cn);
 
     let cert = Certificate::from_params(params)
         .map_err(|err| format!("Failed to build self-signed Root CA certificate: {err}"))?;
@@ -87,7 +99,69 @@ fn build_root_ca_certificate_pem(
         .as_bytes()
         .to_vec();
 
-    Ok((private_key_bytes.to_vec(), public_key_sec1, cert_pem))
+    Ok((private_key_bytes, public_key_sec1, cert_pem))
+}
+
+#[cfg(any(unix, test))]
+fn validate_loaded_root_ca_certificate(
+    ca_tag: &str,
+    certificate_pem: &str,
+    private_key_bytes: &[u8],
+) -> Result<(), String> {
+    let cert_der = parse_pem_to_der(certificate_pem)?;
+    let (remaining, certificate) = x509_parser::certificate::X509Certificate::from_der(&cert_der)
+        .map_err(|_| "Root CA certificate is invalid DER".to_string())?;
+    if !remaining.is_empty() {
+        return Err("Root CA certificate contains trailing DER data".into());
+    }
+    if certificate.subject() != certificate.issuer()
+        || !certificate.is_ca()
+        || !certificate.validity().is_valid()
+        || certificate.verify_signature(None).is_err()
+    {
+        return Err("Root CA certificate failed self-signed CA validation".into());
+    }
+    certificate
+        .extensions_map()
+        .map_err(|_| "Root CA certificate contains duplicate or invalid extensions".to_string())?;
+    let constraints = certificate
+        .basic_constraints()
+        .map_err(|_| "Root CA basicConstraints is invalid".to_string())?
+        .ok_or_else(|| "Root CA certificate has no basicConstraints".to_string())?;
+    if !constraints.value.ca {
+        return Err("Root CA certificate does not grant CA capability".into());
+    }
+    let usage = certificate
+        .key_usage()
+        .map_err(|_| "Root CA keyUsage is invalid".to_string())?
+        .ok_or_else(|| "Root CA certificate has no keyUsage".to_string())?;
+    if !usage.value.key_cert_sign() || !usage.value.crl_sign() {
+        return Err("Root CA keyUsage does not permit CA signing".into());
+    }
+    let expected_cn = format!("kms-root-ca-{ca_tag}");
+    let common_names: Vec<_> = certificate.subject().iter_common_name().collect();
+    if common_names.len() != 1
+        || common_names[0]
+            .as_str()
+            .map_err(|_| "Root CA common name is invalid")?
+            != expected_cn
+    {
+        return Err("Root CA certificate subject does not match the requested CA tag".into());
+    }
+    let private_key: [u8; 32] = private_key_bytes
+        .try_into()
+        .map_err(|_| "Invalid Root CA private key length".to_string())?;
+    let signing_key = p256::ecdsa::SigningKey::from_bytes(&private_key)
+        .map_err(|_| "Invalid Root CA private key scalar".to_string())?;
+    if certificate.public_key().subject_public_key.data
+        != signing_key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+    {
+        return Err("Root CA private key does not match its certificate".into());
+    }
+    Ok(())
 }
 
 // Deprecated: heuristic extraction removed. Use x509-parser to parse CSRs.
@@ -95,128 +169,219 @@ fn build_root_ca_certificate_pem(
 
 #[cfg(any(unix, test))]
 fn build_and_sign_certificate(
-    _ca_sk_bytes: &[u8],
-    _csr_der_or_spki: &[u8],
-    _validity_days: u32,
-    _is_csr: bool,
+    ca_sk_bytes: &[u8],
+    csr_der: &[u8],
+    root_certificate_pem: &str,
+    validity_seconds: u32,
 ) -> Result<String, String> {
-    // Implement a minimal TBSCertificate builder for two modes:
-    // - Root self-signed certificate when _is_csr == false: _csr_der_or_spki is ignored
-    // - Intermediate when _is_csr == true: _csr_der_or_spki is the SPKI raw bytes
-    use yasna::models::ObjectIdentifier;
-
-    // For now we will construct a minimal TBSCertificate for Root: subject==issuer,
-    // basicConstraints CA:true, keyUsage keyCertSign|cRLSign, and subjectPublicKeyInfo
-    // constructed from the provided public key bytes (for Root we must derive from CA public key)
-
-    // Since _ca_sk_bytes contains the private scalar, derive public key SEC1 point
     use p256::ecdsa::SigningKey;
+    use rand::RngCore;
+    use x509_parser::extensions::{GeneralName, ParsedExtension};
+    use yasna::models::ObjectIdentifier;
+    use zeroize::Zeroizing;
 
-    // Build public key from private scalar
-    let sk_arr: [u8; 32] = match <[u8; 32]>::try_from(_ca_sk_bytes) {
-        Ok(a) => a,
+    let sk_arr = Zeroizing::new(match <[u8; 32]>::try_from(ca_sk_bytes) {
+        Ok(bytes) => bytes,
         Err(_) => return Err("Invalid CA private key length".to_string()),
-    };
-    let signing_key = match SigningKey::from_bytes(&sk_arr) {
+    });
+    let signing_key = match SigningKey::from_bytes(&*sk_arr) {
         Ok(k) => k,
         Err(_) => return Err("Failed to construct signing key".to_string()),
     };
-    let verifying_key = signing_key.verifying_key();
-    let public_point = verifying_key.to_encoded_point(false);
-    // Prepare SubjectPublicKeyInfo DER to embed into TBSCertificate.
-    // If issuing from a CSR, extract SPKI from CSR DER; otherwise construct SPKI from CA public key.
-    let subject_spki_der: Vec<u8> = if _is_csr {
-        match x509_parser::certification_request::X509CertificationRequest::from_der(
-            _csr_der_or_spki,
-        ) {
-            Ok((_, csr)) => csr.certification_request_info.subject_pki.raw.to_vec(),
-            Err(_) => return Err("Failed to parse CSR to extract SubjectPublicKeyInfo".to_string()),
+    let csr = match x509_parser::certification_request::X509CertificationRequest::from_der(csr_der)
+    {
+        Ok(([], csr)) => csr,
+        _ => return Err("Failed to parse complete PKCS#10 CSR".into()),
+    };
+    csr.verify_signature()
+        .map_err(|_| "CSR signature verification failed".to_string())?;
+    if csr.signature_algorithm.algorithm.to_id_string() != "1.2.840.10045.4.3.2" {
+        return Err("CSR signature algorithm must be ECDSA with SHA-256".into());
+    }
+    csr.certification_request_info
+        .attributes_map()
+        .map_err(|_| "CSR contains duplicate attributes".to_string())?;
+    for attribute in csr.certification_request_info.iter_attributes() {
+        if attribute.oid.to_id_string() != "1.2.840.113549.1.9.14" {
+            return Err("CSR contains an unsupported request attribute".into());
         }
+    }
+    let subject_attributes: Vec<_> = csr
+        .certification_request_info
+        .subject
+        .iter_attributes()
+        .collect();
+    if subject_attributes.len() != 1
+        || subject_attributes[0].attr_type().to_id_string() != "2.5.4.3"
+        || subject_attributes[0]
+            .as_str()
+            .map_err(|_| "CSR common name is invalid".to_string())?
+            .trim()
+            .is_empty()
+        || subject_attributes[0]
+            .as_str()
+            .map_err(|_| "CSR common name is invalid".to_string())?
+            .len()
+            > 255
+    {
+        return Err(
+            "CSR subject must contain exactly one non-empty commonName (maximum 255 bytes)".into(),
+        );
+    }
+    let subject_key = &csr.certification_request_info.subject_pki;
+    if subject_key.algorithm.algorithm.to_id_string() != "1.2.840.10045.2.1"
+        || subject_key
+            .algorithm
+            .parameters
+            .as_ref()
+            .is_none_or(|parameters| {
+                parameters.as_bytes() != [0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]
+            })
+    {
+        return Err("CSR public key must use the NIST P-256 curve".into());
+    }
+    p256::ecdsa::VerifyingKey::from_sec1_bytes(&subject_key.subject_public_key.data)
+        .map_err(|_| "CSR contains an invalid P-256 public key".to_string())?;
+
+    let mut uri_sans = Vec::new();
+    let mut saw_san = false;
+    if let Some(requested_extensions) = csr.requested_extensions() {
+        for extension in requested_extensions {
+            match extension {
+                ParsedExtension::SubjectAlternativeName(san) => {
+                    if saw_san {
+                        return Err("CSR contains duplicate subjectAltName extensions".into());
+                    }
+                    saw_san = true;
+                    if san.general_names.is_empty() {
+                        return Err("CSR subjectAltName must not be empty".into());
+                    }
+                    for name in &san.general_names {
+                        let GeneralName::URI(uri) = name else {
+                            return Err(
+                                "Only SPIFFE URI subjectAltName values are permitted".into()
+                            );
+                        };
+                        if uri.len() > 2048 || !is_permitted_spiffe_uri(uri) {
+                            return Err("CSR contains an invalid or non-SPIFFE URI SAN".into());
+                        }
+                        if uri_sans.iter().any(|existing| existing == uri) {
+                            return Err("CSR contains duplicate URI SAN values".into());
+                        }
+                        uri_sans.push(*uri);
+                        if uri_sans.len() > 8 {
+                            return Err("CSR contains too many URI SAN values".into());
+                        }
+                    }
+                }
+                _ => {
+                    return Err("CSR requested an extension outside the SPIRE CA profile".into());
+                }
+            }
+        }
+    }
+
+    let root_der = parse_pem_to_der(root_certificate_pem)?;
+    let (root_remaining, root_certificate) =
+        x509_parser::certificate::X509Certificate::from_der(&root_der)
+            .map_err(|_| "Stored Root CA certificate is invalid".to_string())?;
+    if !root_remaining.is_empty()
+        || root_certificate.subject() != root_certificate.issuer()
+        || !root_certificate.is_ca()
+        || !root_certificate.validity().is_valid()
+        || root_certificate.verify_signature(None).is_err()
+    {
+        return Err("Stored Root CA certificate failed integrity checks".into());
+    }
+    let root_key_usage = root_certificate
+        .key_usage()
+        .map_err(|_| "Stored Root CA keyUsage is invalid".to_string())?
+        .ok_or_else(|| "Stored Root CA has no keyUsage".to_string())?;
+    if !root_key_usage.value.key_cert_sign() || !root_key_usage.value.crl_sign() {
+        return Err("Stored Root CA cannot sign certificates".into());
+    }
+    let root_constraints = root_certificate
+        .basic_constraints()
+        .map_err(|_| "Stored Root CA basicConstraints is invalid".to_string())?
+        .ok_or_else(|| "Stored Root CA has no basicConstraints".to_string())?;
+    if !root_constraints.value.ca {
+        return Err("Stored Root CA is not authorized to sign certificates".into());
+    }
+    if root_certificate.public_key().subject_public_key.data
+        != signing_key
+            .verifying_key()
+            .to_encoded_point(false)
+            .as_bytes()
+    {
+        return Err("Loaded Root CA key does not match the Root CA certificate".into());
+    }
+
+    if validity_seconds == 0 {
+        return Err("Intermediate CA validity must be positive".into());
+    }
+    let now = time::OffsetDateTime::now_utc();
+    let not_before = time::OffsetDateTime::from_unix_timestamp(now.unix_timestamp())
+        .map_err(|_| "Current time is outside the X.509 range".to_string())?;
+    let requested_seconds = i64::from(validity_seconds.min(365 * 86_400));
+    let requested_not_after = not_before + time::Duration::seconds(requested_seconds);
+    let root_not_after = time::OffsetDateTime::from_unix_timestamp(
+        root_certificate.validity().not_after.timestamp(),
+    )
+    .map_err(|_| "Root CA expiration is outside the X.509 range".to_string())?;
+    let not_after = std::cmp::min(requested_not_after, root_not_after);
+    if not_after <= not_before {
+        return Err("Root CA expires before the requested intermediate validity".into());
+    }
+
+    let mut serial = [0u8; 8];
+    rand::rngs::OsRng.fill_bytes(&mut serial);
+    let serial = u64::from_be_bytes(serial).max(1);
+    let signature_oid = ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 4, 3, 2]);
+    let san_der = if uri_sans.is_empty() {
+        None
     } else {
-        let public_point_bytes = public_point.as_bytes();
-        yasna::construct_der(|writer| {
+        Some(yasna::construct_der(|writer| {
             writer.write_sequence(|writer| {
-                writer.next().write_sequence(|writer| {
+                for uri in &uri_sans {
                     writer
                         .next()
-                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 2, 1]));
-                    writer
-                        .next()
-                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 3, 1, 7]));
-                });
-                writer
-                    .next()
-                    .write_bitvec_bytes(public_point_bytes, 8 * public_point_bytes.len());
+                        .write_tagged_implicit(yasna::Tag::context(6), |writer| {
+                            writer.write_bytes(uri.as_bytes());
+                        });
+                }
             });
-        })
+        }))
     };
 
-    // TBSCertificate DER construction
     let tbs_der = yasna::construct_der(|writer| {
         writer.write_sequence(|writer| {
-            // version [0] EXPLICIT v3
             writer
                 .next()
                 .write_tagged(yasna::Tag::context(0), |writer| {
                     writer.write_u8(2);
                 });
-            // serialNumber (use random 64-bit)
-            use rand::RngCore;
-            let mut serial = [0u8; 8];
-            rand::rngs::OsRng.fill_bytes(&mut serial);
-            writer.next().write_u64(u64::from_be_bytes(serial));
-            // signature AlgorithmIdentifier (ecdsa-with-SHA256 OID 1.2.840.10045.4.3.2)
-            let oid = ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 4, 3, 2]);
+            writer.next().write_u64(serial);
             writer.next().write_sequence(|writer| {
-                writer.next().write_oid(&oid);
+                writer.next().write_oid(&signature_oid);
             });
-            // issuer (use commonName = kms-root-ca)
-            writer.next().write_sequence(|writer| {
-                writer.next().write_set(|writer| {
-                    writer.next().write_sequence(|writer| {
-                        // OID for commonName
-                        writer
-                            .next()
-                            .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 4, 3]));
-                        writer.next().write_utf8_string("kms-root-ca");
-                    });
-                });
-            });
-            // validity
-            use time::Duration as TimeDuration;
-            use time::OffsetDateTime;
             use yasna::models::UTCTime;
-            // Truncate subseconds: yasna's UTCTime cannot express non-zero nanoseconds
-            let now_tmp = OffsetDateTime::now_utc();
-            let not_before: OffsetDateTime =
-                OffsetDateTime::from_unix_timestamp(now_tmp.unix_timestamp()).unwrap_or(now_tmp);
-            let not_after: OffsetDateTime = not_before + TimeDuration::days(_validity_days as i64);
+            writer.next().write_der(root_certificate.subject().as_raw());
             writer.next().write_sequence(|writer| {
                 let nb_t = UTCTime::from_datetime(not_before);
                 let na_t = UTCTime::from_datetime(not_after);
                 writer.next().write_utctime(&nb_t);
                 writer.next().write_utctime(&na_t);
-                let _ = Ok::<(), ()>(());
             });
-            // subject (same as issuer)
-            writer.next().write_sequence(|writer| {
-                writer.next().write_set(|writer| {
-                    writer.next().write_sequence(|writer| {
-                        writer
-                            .next()
-                            .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 4, 3]));
-                        writer.next().write_utf8_string("kms-root-ca");
-                    });
-                });
-            });
-            // subjectPublicKeyInfo: embed precomputed SubjectPublicKeyInfo DER
-            writer.next().write_der(&subject_spki_der);
-            // extensions [3]
+            writer
+                .next()
+                .write_der(csr.certification_request_info.subject.as_raw());
+            writer
+                .next()
+                .write_der(csr.certification_request_info.subject_pki.raw);
             writer
                 .next()
                 .write_tagged(yasna::Tag::context(3), |writer| {
                     writer.write_sequence(|writer| {
-                        // basicConstraints (OID 2.5.29.19) critical true, cA:true
                         writer.next().write_sequence(|writer| {
                             writer
                                 .next()
@@ -225,73 +390,55 @@ fn build_and_sign_certificate(
                             let bc = yasna::construct_der(|writer| {
                                 writer.write_sequence(|writer| {
                                     writer.next().write_bool(true);
+                                    writer.next().write_u8(0);
                                 });
                             });
                             writer.next().write_bytes(&bc);
                         });
-                        // keyUsage (OID 2.5.29.15) critical true, bits keyCertSign(5) + cRLSign(6)
                         writer.next().write_sequence(|writer| {
                             writer
                                 .next()
                                 .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 29, 15]));
                             writer.next().write_bool(true);
                             let ku = yasna::construct_der(|writer| {
-                                // Construct a BIT STRING where bit positions follow X.509 spec:
-                                // bit 0 = digitalSignature, 1 = nonRepudiation, 2 = keyEncipherment,
-                                // 3 = dataEncipherment, 4 = keyAgreement, 5 = keyCertSign, 6 = cRLSign
-                                // We need bits 5 and 6 set => first octet 0b01100000
-                                // Write 8 bits (one octet) with bits 5 and 6 set.
-                                // Set bits 5 (keyCertSign) and 6 (cRLSign).
-                                // For DER BIT STRING (MSB-first) the highest set bit index is 6,
-                                // so we need 7 meaningful bits (bit_len = 7) and 1 unused bit in final octet.
-                                // In that 7-bit field, bit indexes 5 and 6 correspond to the two least-significant
-                                // bits of the 7-bit sequence -> data byte 0x03 (0b00000011) with bit_len=7.
-                                // This produces an OCTET STRING content: [unused_bits=1][0x03].
-                                // Correct: set keyCertSign (bit 5 -> 0x04) and cRLSign (bit 6 -> 0x02)
-                                // Combined value = 0x06 (0b00000110).
-                                // Encode as a full octet (8 bits) to avoid unused-bits handling complexity.
-                                writer.write_bitvec_bytes(&[0x06], 8);
+                                writer.write_bitvec_bytes(&[0x06], 7);
                             });
                             writer.next().write_bytes(&ku);
                         });
+                        if let Some(san_der) = &san_der {
+                            writer.next().write_sequence(|writer| {
+                                writer
+                                    .next()
+                                    .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 29, 17]));
+                                let san = yasna::construct_der(|writer| writer.write_der(san_der));
+                                writer.next().write_bytes(&san);
+                            });
+                        }
                     });
                 });
         });
     });
 
-    // Now request vHSM to sign the TBS using existing SignWithCaKey (we are inside vHSM, so call handler directly)
-    // For the self-signed Root case we can sign using the local key material directly without RPC.
-    // Use SHA-256 and ECDSA P-256 signing; produce ASN.1 DER signature
-    use p256::ecdsa::SigningKey as P256SigningKey;
     use p256::ecdsa::signature::DigestSigner;
     use sha2::Sha256;
 
-    let signing_key2 = match P256SigningKey::from_bytes(&sk_arr) {
-        Ok(k) => k,
-        Err(_) => return Err("Failed to construct signing key for final signing".to_string()),
-    };
     let mut hasher = Sha256::new();
     hasher.update(&tbs_der);
-    let sig = signing_key2.sign_digest(hasher);
+    let sig = signing_key.sign_digest(hasher);
     let der_sig = sig.to_der().as_bytes().to_vec();
 
-    // Assemble final certificate: SEQUENCE { tbsCert, signatureAlgorithm, signatureValue }
     let cert_der = yasna::construct_der(|writer| {
         writer.write_sequence(|writer| {
             writer.next().write_der(&tbs_der);
-            // signatureAlgorithm
-            let oid = ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 4, 3, 2]);
             writer.next().write_sequence(|writer| {
-                writer.next().write_oid(&oid);
+                writer.next().write_oid(&signature_oid);
             });
-            // signature BIT STRING
             writer
                 .next()
                 .write_bitvec_bytes(&der_sig, der_sig.len() * 8);
         });
     });
 
-    // PEM encode manually
     let b64 = BASE64_STANDARD.encode(&cert_der);
     let mut pem_str = String::new();
     pem_str.push_str("-----BEGIN CERTIFICATE-----\n");
@@ -300,11 +447,54 @@ fn build_and_sign_certificate(
         pem_str.push('\n');
     }
     pem_str.push_str("-----END CERTIFICATE-----\n");
-    // For debugging: if this was an intermediate signed from a CSR, write PEM to /tmp for inspection.
-    if _is_csr {
-        let _ = std::fs::write("/tmp/vhsm_signed_intermediate.pem", &pem_str);
+    let (remaining, issued) = x509_parser::certificate::X509Certificate::from_der(&cert_der)
+        .map_err(|_| "Generated intermediate certificate is invalid DER".to_string())?;
+    if !remaining.is_empty()
+        || issued.subject().as_raw() != csr.certification_request_info.subject.as_raw()
+        || issued.tbs_certificate.subject_pki.raw != csr.certification_request_info.subject_pki.raw
+        || issued.issuer() != root_certificate.subject()
+        || !issued.is_ca()
+        || issued
+            .verify_signature(Some(&root_certificate.tbs_certificate.subject_pki))
+            .is_err()
+    {
+        return Err("Generated intermediate certificate failed post-signing validation".into());
     }
     Ok(pem_str)
+}
+
+#[cfg(any(unix, test))]
+fn is_permitted_spiffe_uri(uri: &str) -> bool {
+    if !uri.is_ascii() || !uri.starts_with("spiffe://") || uri.contains(['?', '#', '\\', '%']) {
+        return false;
+    }
+    let Some(authority_and_path) = uri.strip_prefix("spiffe://") else {
+        return false;
+    };
+    let Some((authority, path)) = authority_and_path.split_once('/') else {
+        return false;
+    };
+    if authority.is_empty()
+        || authority.len() > 253
+        || path.is_empty()
+        || authority.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return false;
+    }
+    !path.split('/').any(|segment| {
+        segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.bytes().any(|byte| byte.is_ascii_control())
+    })
 }
 
 #[cfg(any(unix, test))]
@@ -441,6 +631,99 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::RwLock;
     use zeroize::Zeroizing;
+
+    fn ca_csr(common_name: &str, san: Option<&str>) -> Vec<u8> {
+        use rcgen::{Certificate, CertificateParams, DistinguishedName, DnType, SanType};
+
+        let mut params = CertificateParams::new(Vec::<String>::new());
+        params.alg = &rcgen::PKCS_ECDSA_P256_SHA256;
+        params.distinguished_name = DistinguishedName::new();
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        if let Some(san) = san {
+            params.subject_alt_names.push(SanType::URI(san.to_owned()));
+        }
+        Certificate::from_params(params)
+            .expect("CSR key generation")
+            .serialize_request_der()
+            .expect("CSR serialization")
+    }
+
+    fn csr_requesting_ca_capability() -> Vec<u8> {
+        use p256::ecdsa::SigningKey;
+        use p256::ecdsa::signature::DigestSigner;
+        use p256::pkcs8::EncodePublicKey;
+        use sha2::Digest;
+        use sha2::Sha256;
+        use yasna::models::ObjectIdentifier;
+
+        let signing_key = SigningKey::from_bytes(&[7u8; 32]).expect("P-256 test key");
+        let subject_der = yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                writer.next().write_set(|writer| {
+                    writer.next().write_sequence(|writer| {
+                        writer
+                            .next()
+                            .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 4, 3]));
+                        writer.next().write_utf8_string("spire-ca-request");
+                    });
+                });
+            });
+        });
+        let public_key_der = signing_key
+            .verifying_key()
+            .to_public_key_der()
+            .expect("SPKI serialization");
+        let basic_constraints_der = yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| writer.next().write_bool(true));
+        });
+        let attribute_der = yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                writer.next().write_oid(&ObjectIdentifier::from_slice(&[
+                    1, 2, 840, 113549, 1, 9, 14,
+                ]));
+                writer.next().write_set(|writer| {
+                    writer.next().write_sequence(|writer| {
+                        writer.next().write_sequence(|writer| {
+                            writer
+                                .next()
+                                .write_oid(&ObjectIdentifier::from_slice(&[2, 5, 29, 19]));
+                            writer.next().write_bytes(&basic_constraints_der);
+                        });
+                    });
+                });
+            });
+        });
+        let certification_request_info = yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                writer.next().write_u8(0);
+                writer.next().write_der(&subject_der);
+                writer.next().write_der(public_key_der.as_bytes());
+                writer
+                    .next()
+                    .write_tagged(yasna::Tag::context(0), |writer| {
+                        writer.write_set(|writer| writer.next().write_der(&attribute_der));
+                    });
+            });
+        });
+        let mut digest = Sha256::new();
+        digest.update(&certification_request_info);
+        let signature = signing_key.sign_digest(digest).to_der();
+        yasna::construct_der(|writer| {
+            writer.write_sequence(|writer| {
+                writer.next().write_der(&certification_request_info);
+                writer.next().write_sequence(|writer| {
+                    writer
+                        .next()
+                        .write_oid(&ObjectIdentifier::from_slice(&[1, 2, 840, 10045, 4, 3, 2]));
+                });
+                writer
+                    .next()
+                    .write_bitvec_bytes(signature.as_bytes(), signature.as_bytes().len() * 8);
+            });
+        })
+    }
 
     fn test_ciphertext_context() -> CiphertextContext {
         CiphertextContext::new(EncryptionPurpose::ApplicationData, "vhsm-test")
@@ -1288,21 +1571,23 @@ mod tests {
         }
 
         for ca_tag in ["root", "tenant-ca"] {
+            let not_after_unix = time::OffsetDateTime::now_utc().unix_timestamp() + 86_400;
             let generated = handle_request(
                 HsmRequest::InitRootCa {
                     ca_tag: ca_tag.into(),
-                    common_name: "kms-root-ca".into(),
-                    validity_days: 365,
+                    common_name: format!("kms-root-ca-{ca_tag}"),
+                    not_after_unix,
                     algorithm: "ECDSA_P256".into(),
                 },
                 state.clone(),
             )
             .await;
-            let encrypted_private_key = match generated {
+            let (encrypted_private_key, certificate_pem) = match generated {
                 HsmResponse::RootCaKeyGenerated {
                     encrypted_private_key,
+                    certificate_pem: Some(certificate_pem),
                     ..
-                } => encrypted_private_key,
+                } => (encrypted_private_key, certificate_pem),
                 other => panic!("unexpected Root CA generation response: {other:?}"),
             };
 
@@ -1311,6 +1596,7 @@ mod tests {
                     HsmRequest::LoadRootCa {
                         ca_tag: ca_tag.into(),
                         encrypted_private_key: encrypted_private_key.clone(),
+                        certificate_pem: certificate_pem.clone(),
                     },
                     state.clone(),
                 )
@@ -1322,6 +1608,7 @@ mod tests {
                     HsmRequest::LoadRootCa {
                         ca_tag: format!("{ca_tag}-wrong"),
                         encrypted_private_key,
+                        certificate_pem,
                     },
                     state.clone(),
                 )
@@ -1330,6 +1617,111 @@ mod tests {
             ));
             assert!(state.read().await.active_ca_keys.contains_key(ca_tag));
         }
+    }
+
+    #[test]
+    fn intermediate_certificate_preserves_approved_csr_fields_and_verifies() {
+        use x509_parser::extensions::GeneralName;
+        use x509_parser::prelude::FromDer;
+
+        let now = time::OffsetDateTime::now_utc();
+        let (root_private_key, _, root_pem) = super::build_root_ca_certificate_pem(
+            "root",
+            "ignored",
+            (now + time::Duration::days(365)).unix_timestamp(),
+        )
+        .expect("Root CA generation");
+        let csr_der = ca_csr("spire-server", Some("spiffe://example.org/spire/server"));
+        let csr = x509_parser::certification_request::X509CertificationRequest::from_der(&csr_der)
+            .expect("parse CSR")
+            .1;
+
+        let issued_pem =
+            super::build_and_sign_certificate(&root_private_key, &csr_der, &root_pem, 3600)
+                .expect("issue intermediate");
+        let issued_der = super::parse_pem_to_der(&issued_pem).expect("issued DER");
+        let (_, issued) = x509_parser::certificate::X509Certificate::from_der(&issued_der)
+            .expect("parse issued certificate");
+        let root_der = super::parse_pem_to_der(&root_pem).expect("root DER");
+        let (_, root) = x509_parser::certificate::X509Certificate::from_der(&root_der)
+            .expect("parse root certificate");
+
+        assert_eq!(
+            issued.subject().as_raw(),
+            csr.certification_request_info.subject.as_raw()
+        );
+        assert_eq!(
+            issued.tbs_certificate.subject_pki.raw,
+            csr.certification_request_info.subject_pki.raw
+        );
+        assert_eq!(issued.issuer(), root.subject());
+        assert!(
+            issued
+                .verify_signature(Some(&root.tbs_certificate.subject_pki))
+                .is_ok()
+        );
+        assert!(issued.is_ca());
+        assert!(
+            issued
+                .basic_constraints()
+                .expect("basicConstraints parse")
+                .expect("basicConstraints present")
+                .value
+                .ca
+        );
+        assert!(
+            issued
+                .key_usage()
+                .expect("keyUsage parse")
+                .expect("keyUsage present")
+                .value
+                .key_cert_sign()
+        );
+        let san = issued
+            .subject_alternative_name()
+            .expect("SAN parse")
+            .expect("SAN present");
+        assert!(san.value.general_names.iter().any(|name| matches!(
+            name,
+            GeneralName::URI(uri) if *uri == "spiffe://example.org/spire/server"
+        )));
+        assert!(issued.validity().not_after.timestamp() <= now.unix_timestamp() + 3600);
+    }
+
+    #[test]
+    fn intermediate_signing_rejects_bad_signature_ca_extensions_and_non_spiffe_san() {
+        let now = time::OffsetDateTime::now_utc();
+        let (root_private_key, _, root_pem) = super::build_root_ca_certificate_pem(
+            "root",
+            "ignored",
+            (now + time::Duration::days(365)).unix_timestamp(),
+        )
+        .expect("Root CA generation");
+
+        let mut invalid_signature = ca_csr("spire-server", None);
+        let last = invalid_signature.len() - 1;
+        invalid_signature[last] ^= 1;
+        assert!(
+            super::build_and_sign_certificate(
+                &root_private_key,
+                &invalid_signature,
+                &root_pem,
+                3600
+            )
+            .is_err()
+        );
+
+        let ca_request = csr_requesting_ca_capability();
+        assert!(
+            super::build_and_sign_certificate(&root_private_key, &ca_request, &root_pem, 3600)
+                .is_err()
+        );
+
+        let dns_san_csr = ca_csr("spire-server", Some("not-a-spiffe-id"));
+        assert!(
+            super::build_and_sign_certificate(&root_private_key, &dns_san_csr, &root_pem, 3600)
+                .is_err()
+        );
     }
 
     #[tokio::test]

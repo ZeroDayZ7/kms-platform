@@ -7,7 +7,7 @@ use kms_db::{
 use crate::{
     domain::{
         audit::models::AuditLog,
-        keys::repository::{RootCaPrivateKeyEnvelope, RootCaRegistration, RootCaRepository},
+        keys::repository::{RootCaRecord, RootCaRegistration, RootCaRepository},
     },
     errors::{AppError, AppResult},
 };
@@ -31,15 +31,20 @@ impl RootCaRepository for PgRootCaRepository {
             .map_err(database_error)
     }
 
-    async fn loadable_private_key_by_tag(
-        &self,
-        ca_tag: &str,
-    ) -> AppResult<Option<RootCaPrivateKeyEnvelope>> {
+    async fn active_by_tag(&self, ca_tag: &str) -> AppResult<Option<RootCaRecord>> {
         RootCaQueries::fetch_active_by_tag(&self.pool, ca_tag)
             .await
             .map(|row| {
-                row.map(|row| RootCaPrivateKeyEnvelope {
+                row.map(|row| RootCaRecord {
+                    id: row.id,
+                    ca_tag: row.ca_tag,
+                    algorithm: row.algorithm,
+                    public_key: row.public_key,
                     encrypted_private_key: row.encrypted_private_key,
+                    certificate_pem: row.certificate_pem,
+                    serial_number: row.serial_number,
+                    status: row.status,
+                    expires_at: row.expires_at,
                 })
             })
             .map_err(database_error)

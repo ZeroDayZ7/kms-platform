@@ -203,8 +203,18 @@ pub trait KmsCryptoService: Send + Sync {
         algorithm: KeyAlgorithm,
         context: CiphertextContext,
     ) -> AppResult<GeneratedDataKey>;
-    async fn generate_root_ca(&self, ca_tag: &str, algorithm: &str) -> AppResult<GeneratedRootCa>;
-    async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()>;
+    async fn generate_root_ca(
+        &self,
+        ca_tag: &str,
+        algorithm: &str,
+        not_after_unix: i64,
+    ) -> AppResult<GeneratedRootCa>;
+    async fn load_root_ca(
+        &self,
+        ca_tag: &str,
+        encrypted_private_key: &[u8],
+        certificate_pem: &str,
+    ) -> AppResult<()>;
     async fn encrypt(
         &self,
         plaintext: &[u8],

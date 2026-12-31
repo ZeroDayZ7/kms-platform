@@ -9,6 +9,7 @@ use tonic_health::ServingStatus;
 
 use tokio::sync::Mutex as AsyncMutex;
 use tonic::{Request, Response, Status};
+use x509_parser::prelude::FromDer;
 
 // Simplify complex channel sender types for Clippy
 type StdioSender = tokio::sync::mpsc::Sender<Result<StdioData, Status>>;
@@ -480,51 +481,79 @@ impl PrivateInit for PrivateInitService {
     }
 }
 
-fn parse_pem_to_der_list(pem_str: &str, label: &str) -> Vec<Vec<u8>> {
-    match pem::parse_many(pem_str) {
-        Ok(pem_blocks) => {
-            let mut der_list = Vec::new();
-            for block in pem_blocks {
-                der_list.push(block.into_contents());
-            }
-            der_list
-        }
-        Err(err) => {
-            tracing::error!(error = %err, label = %label, "PEM_PARSE_FAILED");
-            Vec::new()
-        }
+fn parse_single_certificate(pem_text: &str, label: &str) -> Result<Vec<u8>, String> {
+    let mut blocks =
+        pem::parse_many(pem_text).map_err(|error| format!("{label} PEM parse failed: {error}"))?;
+    if blocks.len() != 1 || blocks[0].tag() != "CERTIFICATE" {
+        return Err(format!(
+            "{label} must contain exactly one CERTIFICATE PEM block"
+        ));
     }
+    Ok(blocks.remove(0).into_contents())
 }
 
-fn build_mint_x509ca_response(certs_pem_list: &[String]) -> MintX509caResponse {
-    let mut chain = Vec::new();
-    for cert_pem in certs_pem_list {
-        let der_blocks = parse_pem_to_der_list(cert_pem, "certificate");
-        for der in der_blocks {
-            chain.push(X509Certificate {
-                asn1: der,
-                tainted: false,
-            });
-        }
+fn build_mint_x509ca_response(
+    certificate_pem: &str,
+    root_certificate_pem: &str,
+) -> Result<MintX509caResponse, String> {
+    let chain_der = parse_single_certificate(certificate_pem, "issued CA")?;
+    let root_der = parse_single_certificate(root_certificate_pem, "upstream root")?;
+    let (chain_remaining, chain_cert) =
+        x509_parser::certificate::X509Certificate::from_der(&chain_der)
+            .map_err(|error| format!("issued CA certificate DER is invalid: {error}"))?;
+    let (root_remaining, root_cert) =
+        x509_parser::certificate::X509Certificate::from_der(&root_der)
+            .map_err(|error| format!("upstream root certificate DER is invalid: {error}"))?;
+    if !chain_remaining.is_empty() || !root_remaining.is_empty() {
+        return Err("Certificate PEM contains trailing DER data".into());
+    }
+    if !root_cert.is_ca()
+        || root_cert.subject() != root_cert.issuer()
+        || root_cert.verify_signature(None).is_err()
+        || !root_cert.validity().is_valid()
+    {
+        return Err(
+            "Upstream root certificate failed CA, validity, or self-signature checks".into(),
+        );
+    }
+    if !chain_cert.is_ca()
+        || chain_cert.issuer() != root_cert.subject()
+        || chain_cert
+            .verify_signature(Some(&root_cert.tbs_certificate.subject_pki))
+            .is_err()
+        || !chain_cert.validity().is_valid()
+        || chain_cert.validity().not_before.timestamp()
+            < root_cert.validity().not_before.timestamp()
+        || chain_cert.validity().not_after.timestamp() > root_cert.validity().not_after.timestamp()
+    {
+        return Err("Issued CA certificate is not valid under the supplied upstream root".into());
+    }
+    let root_key_usage = root_cert
+        .key_usage()
+        .map_err(|error| format!("Upstream root keyUsage is invalid: {error}"))?
+        .ok_or_else(|| "Upstream root has no keyUsage".to_string())?;
+    let chain_key_usage = chain_cert
+        .key_usage()
+        .map_err(|error| format!("Issued CA keyUsage is invalid: {error}"))?
+        .ok_or_else(|| "Issued CA has no keyUsage".to_string())?;
+    if !root_key_usage.value.key_cert_sign()
+        || !root_key_usage.value.crl_sign()
+        || !chain_key_usage.value.key_cert_sign()
+        || !chain_key_usage.value.crl_sign()
+    {
+        return Err("Root or issued CA certificate lacks CA signing key usage".into());
     }
 
-    // Do not assume last element is root. If a block contains an explicit
-    // root certificate, it will be supplied separately by the KMS client
-    // and already appended by the caller. Treat the last cert as root only
-    // if there is at least one cert and mark it as the upstream root.
-    let upstream_x509_roots = if chain.is_empty() {
-        Vec::new()
-    } else {
-        vec![chain.last().cloned().unwrap_or_else(|| X509Certificate {
-            asn1: Vec::new(),
+    Ok(MintX509caResponse {
+        x509_ca_chain: vec![X509Certificate {
+            asn1: chain_der,
             tainted: false,
-        })]
-    };
-
-    MintX509caResponse {
-        x509_ca_chain: chain,
-        upstream_x509_roots,
-    }
+        }],
+        upstream_x509_roots: vec![X509Certificate {
+            asn1: root_der,
+            tainted: false,
+        }],
+    })
 }
 
 #[tonic::async_trait]
@@ -544,12 +573,12 @@ impl UpstreamAuthority for UpstreamAuthorityService {
             .unwrap_or_else(|| "<unknown>".to_string());
         let req = request.into_inner();
 
-        // preferred_ttl is in seconds per SPIRE; convert to days for KMS validity
-        // If preferred_ttl <= 0, use a safe default of 30 days.
-        let validity_days = if req.preferred_ttl > 0 {
-            ((req.preferred_ttl as f64) / 86400.0).ceil() as u32
+        // preferred_ttl is in seconds per SPIRE. Preserve the requested maximum
+        // rather than rounding up and issuing a longer-lived CA.
+        let validity_seconds = if req.preferred_ttl > 0 {
+            req.preferred_ttl as u32
         } else {
-            30u32
+            30 * 86_400
         };
 
         tracing::info!(
@@ -558,7 +587,7 @@ impl UpstreamAuthority for UpstreamAuthorityService {
             grpc_path = %path,
             csr_len = req.csr.len(),
             preferred_ttl_sec = req.preferred_ttl,
-            calculated_validity_days = validity_days,
+            calculated_validity_seconds = validity_seconds,
             request_metadata = ?metadata,
             "RPC_ENTER"
         );
@@ -589,7 +618,7 @@ impl UpstreamAuthority for UpstreamAuthorityService {
             kms_socket = %self.config.kms_socket_path,
             ca_tag = %self.config.ca_tag,
             csr_pem_len = csr_pem.len(),
-            validity_days = validity_days,
+            validity_seconds = validity_seconds,
             "KMS_SIGN_REQUEST_PREPARED"
         );
 
@@ -598,7 +627,7 @@ impl UpstreamAuthority for UpstreamAuthorityService {
             KmsSignRequest {
                 csr_pem,
                 ca_tag: self.config.ca_tag.clone(),
-                validity_days,
+                validity_seconds,
                 caller_service: "spire".to_string(),
             },
         )
@@ -629,25 +658,7 @@ impl UpstreamAuthority for UpstreamAuthorityService {
         let response = response
             .map_err(|err| Status::unavailable(format!("kms-service proxy failed: {err}")))?;
 
-        let mut chain = Vec::new();
-        if !response.certificate_pem.trim().is_empty() {
-            chain.push(response.certificate_pem);
-        }
-        if let Some(root) = response.root_certificate_pem
-            && !root.trim().is_empty()
-        {
-            chain.push(root);
-        }
-
-        tracing::info!(
-            service = "UpstreamAuthority",
-            method = "MintX509CAAndSubscribe",
-            grpc_path = %path,
-            chain_items_before_conversion = chain.len(),
-            "CHAIN_PREPARED"
-        );
-
-        if chain.is_empty() {
+        if response.certificate_pem.trim().is_empty() {
             tracing::error!(
                 service = "UpstreamAuthority",
                 method = "MintX509CAAndSubscribe",
@@ -655,11 +666,28 @@ impl UpstreamAuthority for UpstreamAuthorityService {
                 "RPC_RETURN status=INTERNAL empty certificate chain"
             );
             return Err(Status::internal(
-                "kms-service returned an empty certificate chain",
+                "kms-service returned an empty issued CA certificate",
+            ));
+        }
+        let Some(root_certificate_pem) = response.root_certificate_pem.as_deref() else {
+            return Err(Status::failed_precondition(
+                "kms-service did not return the configured upstream trust root",
+            ));
+        };
+        if root_certificate_pem.trim().is_empty() {
+            return Err(Status::failed_precondition(
+                "kms-service returned an empty upstream trust root",
             ));
         }
 
-        let stream_response = build_mint_x509ca_response(&chain);
+        let stream_response = build_mint_x509ca_response(
+            &response.certificate_pem,
+            root_certificate_pem,
+        )
+        .map_err(|error| {
+            tracing::error!(error = %error, ca_tag = %self.config.ca_tag, "SPIRE trust chain validation failed");
+            Status::failed_precondition(format!("KMS returned an invalid SPIRE CA trust chain: {error}"))
+        })?;
 
         tracing::info!(
             service = "UpstreamAuthority",
@@ -900,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn builds_first_stream_response_from_signed_certificate() {
+    fn rejects_non_ca_certificate_in_upstream_chain() {
         let root_cert = r#"-----BEGIN CERTIFICATE-----
 MIIC3zCCAcegAwIBAgIUEVKTaQkekN/ztlAvCHN+v851/1owDQYJKoZIhvcNAQEL
 BQAwFzEVMBMGA1UEAwwMVGVzdCBSb290IENBMB4XDTI2MDkyNzE1MTY0NFoXDTI3
@@ -937,17 +965,40 @@ dMsVOLowlQO503ljgGg79sDuYbidD644FmzmPspoHQgy4Q9hS/1UdeieUS0I3S64
 rTcwViK3d+ALfhamH6lbyzLnbMlLxVFEPH07
 -----END CERTIFICATE-----"#;
 
-        let response = build_mint_x509ca_response(&[leaf_cert.to_string(), root_cert.to_string()]);
-
-        assert_eq!(response.x509_ca_chain.len(), 2);
-        assert_eq!(response.upstream_x509_roots.len(), 1);
-        assert!(!response.x509_ca_chain[0].asn1.is_empty());
+        assert!(build_mint_x509ca_response(leaf_cert, root_cert).is_err());
     }
 
     #[test]
-    fn rejects_empty_certificate_chain() {
-        let response = build_mint_x509ca_response(&[]);
-        assert!(response.x509_ca_chain.is_empty());
-        assert!(response.upstream_x509_roots.is_empty());
+    fn rejects_empty_certificate_and_root() {
+        assert!(build_mint_x509ca_response("", "").is_err());
+    }
+
+    #[test]
+    fn places_issued_ca_and_root_in_separate_response_fields() {
+        use rcgen::{BasicConstraints, Certificate, CertificateParams, IsCa, KeyUsagePurpose};
+
+        let mut root_params = CertificateParams::new(vec!["test-root".into()]);
+        root_params.alg = &rcgen::PKCS_ECDSA_P256_SHA256;
+        root_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let root = Certificate::from_params(root_params).expect("root cert");
+        let root_pem = root.serialize_pem().expect("root PEM");
+
+        let mut issued_params = CertificateParams::new(vec!["spire-server".into()]);
+        issued_params.alg = &rcgen::PKCS_ECDSA_P256_SHA256;
+        issued_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        issued_params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+        let issued = Certificate::from_params(issued_params).expect("issued template");
+        let issued_pem = issued
+            .serialize_pem_with_signer(&root)
+            .expect("issued CA PEM");
+
+        let response = build_mint_x509ca_response(&issued_pem, &root_pem).expect("valid chain");
+        assert_eq!(response.x509_ca_chain.len(), 1);
+        assert_eq!(response.upstream_x509_roots.len(), 1);
+        assert_ne!(
+            response.x509_ca_chain[0].asn1,
+            response.upstream_x509_roots[0].asn1
+        );
     }
 }

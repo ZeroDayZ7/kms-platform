@@ -110,6 +110,7 @@ impl VhsmClient {
         &self,
         ca_tag: &str,
         algorithm: &str,
+        not_after_unix: i64,
     ) -> AppResult<(
         Zeroizing<Vec<u8>>,
         Zeroizing<Vec<u8>>,
@@ -121,17 +122,24 @@ impl VhsmClient {
             &self.socket_path,
             ca_tag,
             algorithm,
+            not_after_unix,
             Some(std::time::Duration::from_secs(self.timeout_secs)),
         )
         .await
         .map_err(Into::into)
     }
 
-    pub async fn load_root_ca(&self, ca_tag: &str, encrypted_private_key: &[u8]) -> AppResult<()> {
+    pub async fn load_root_ca(
+        &self,
+        ca_tag: &str,
+        encrypted_private_key: &[u8],
+        certificate_pem: &str,
+    ) -> AppResult<()> {
         kms_core::hsm::client::load_root_ca_via_hsm(
             &self.socket_path,
             ca_tag,
             encrypted_private_key,
+            certificate_pem,
             Some(std::time::Duration::from_secs(self.timeout_secs)),
         )
         .await

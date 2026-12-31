@@ -215,11 +215,13 @@ pub async fn load_root_ca_via_hsm(
     socket_path: &str,
     ca_tag: &str,
     encrypted_private_key: &[u8],
+    certificate_pem: &str,
     timeout: Option<Duration>,
 ) -> HsmResult<()> {
     let req = HsmRequest::LoadRootCa {
         ca_tag: ca_tag.to_string(),
         encrypted_private_key: encrypted_private_key.to_vec(),
+        certificate_pem: certificate_pem.to_string(),
     };
 
     match send_hsm_request(socket_path, &req, timeout).await? {
@@ -258,6 +260,7 @@ pub async fn generate_root_ca_via_hsm(
     socket_path: &str,
     ca_tag: &str,
     algorithm: &str,
+    not_after_unix: i64,
     timeout: Option<Duration>,
 ) -> HsmResult<(
     Zeroizing<Vec<u8>>,
@@ -266,7 +269,7 @@ pub async fn generate_root_ca_via_hsm(
     String,
     Option<String>,
 )> {
-    let req = init_root_ca_request(ca_tag, algorithm);
+    let req = init_root_ca_request(ca_tag, algorithm, not_after_unix);
 
     match send_hsm_request(socket_path, &req, timeout).await? {
         HsmResponse::RootCaKeyGenerated {
@@ -289,11 +292,11 @@ pub async fn generate_root_ca_via_hsm(
     }
 }
 
-fn init_root_ca_request(ca_tag: &str, algorithm: &str) -> HsmRequest {
+fn init_root_ca_request(ca_tag: &str, algorithm: &str, not_after_unix: i64) -> HsmRequest {
     HsmRequest::InitRootCa {
         ca_tag: ca_tag.to_string(),
-        common_name: "kms-root-ca".to_string(),
-        validity_days: 365 * 20,
+        common_name: format!("kms-root-ca-{ca_tag}"),
+        not_after_unix,
         algorithm: algorithm.to_string(),
     }
 }
@@ -355,7 +358,7 @@ mod tests {
     #[test]
     fn init_root_ca_request_preserves_the_requested_ca_tag() {
         assert!(matches!(
-            init_root_ca_request("tenant-ca", "ECDSA_P256"),
+            init_root_ca_request("tenant-ca", "ECDSA_P256", 1_900_000_000),
             HsmRequest::InitRootCa { ca_tag, .. } if ca_tag == "tenant-ca"
         ));
     }

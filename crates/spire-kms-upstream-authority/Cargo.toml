@@ -17,7 +17,11 @@ tonic = { workspace = true }
 tower-http = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
+x509-parser = { workspace = true }
 
 [build-dependencies]
 protoc-bin-vendored = { workspace = true }
 tonic-build = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

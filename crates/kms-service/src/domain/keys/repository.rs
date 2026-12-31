@@ -24,8 +24,16 @@ pub struct RootCaRegistration {
 }
 
 #[derive(Debug, Clone)]
-pub struct RootCaPrivateKeyEnvelope {
+pub struct RootCaRecord {
+    pub id: Uuid,
+    pub ca_tag: String,
+    pub algorithm: String,
+    pub public_key: Vec<u8>,
     pub encrypted_private_key: Vec<u8>,
+    pub certificate_pem: String,
+    pub serial_number: String,
+    pub status: String,
+    pub expires_at: Option<DateTime<Utc>>,
 }
 
 /// Persistence operations required by Root CA initialization and loading.
@@ -36,10 +44,10 @@ pub trait RootCaRepository: Send + Sync {
         ca_tag: &str,
     ) -> impl std::future::Future<Output = AppResult<bool>> + Send;
 
-    fn loadable_private_key_by_tag(
+    fn active_by_tag(
         &self,
         ca_tag: &str,
-    ) -> impl std::future::Future<Output = AppResult<Option<RootCaPrivateKeyEnvelope>>> + Send;
+    ) -> impl std::future::Future<Output = AppResult<Option<RootCaRecord>>> + Send;
 
     fn create_with_audit(
         &self,

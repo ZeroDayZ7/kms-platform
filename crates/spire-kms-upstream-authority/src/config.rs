@@ -59,6 +59,16 @@ impl PluginConfig {
         if self.ca_tag.trim().is_empty() {
             anyhow::bail!("CA tag must not be empty");
         }
+        if self.ca_tag.len() > 128
+            || !self
+                .ca_tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+            || self.ca_tag == "."
+            || self.ca_tag == ".."
+        {
+            anyhow::bail!("CA tag contains unsupported characters");
+        }
 
         tracing::info!(
             "PLUGIN_CONFIG_VALID spire_socket={} kms_socket={} ca_tag={}",

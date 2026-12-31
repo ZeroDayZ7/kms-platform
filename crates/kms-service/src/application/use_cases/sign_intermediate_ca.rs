@@ -4,12 +4,13 @@ use serde_json::json;
 
 use crate::{
     config::acl::{ControlAction, authorize_control_action},
+    domain::keys::root_ca::{is_valid_ca_tag, validate_root_ca_record},
     domain::{
         audit::{
             models::{AuditAction, RequestContext},
             service::AuditService,
         },
-        keys::models::ServiceId,
+        keys::{models::ServiceId, repository::RootCaRepository},
     },
     errors::{AppError, AppResult},
     server::state::AppState,
@@ -20,12 +21,13 @@ pub struct SignIntermediateCaInput {
     pub caller_service: ServiceId,
     pub ca_tag: String,
     pub csr_pem: String,
-    pub validity_days: u32,
+    pub validity_seconds: u32,
 }
 
 #[derive(Debug, Clone)]
 pub struct SignIntermediateCaOutput {
     pub certificate_pem: String,
+    pub root_certificate_pem: String,
 }
 
 pub struct SignIntermediateCaUseCase<A>
@@ -72,12 +74,9 @@ where
 
             return Err(AppError::Forbidden);
         }
-
-        let req = kms_core::hsm::protocol::HsmRequest::SignIntermediateCa {
-            ca_tag: input.ca_tag.clone(),
-            csr_pem: input.csr_pem.clone(),
-            validity_days: input.validity_days,
-        };
+        if !is_valid_ca_tag(&input.ca_tag) {
+            return Err(AppError::ValidationError("Invalid Root CA tag".into()));
+        }
 
         self.audit_service
             .record_started(
@@ -85,11 +84,44 @@ where
                 AuditAction::CaSignIntermediate,
                 Some(json!({
                     "ca_tag": input.ca_tag,
-                    "validity_days": input.validity_days,
+                    "validity_seconds": input.validity_seconds,
                     "csr_pem_len": input.csr_pem.len(),
                 })),
             )
             .await?;
+
+        let root_ca = match state.root_ca_repo.active_by_tag(&input.ca_tag).await? {
+            Some(record) => record,
+            None => {
+                self.audit_service
+                    .record_failure(
+                        &context,
+                        AuditAction::CaSignIntermediate,
+                        "No active Root CA record exists for the requested tag".into(),
+                    )
+                    .await?;
+                return Err(AppError::NotFound("Active Root CA not found".into()));
+            }
+        };
+        if let Err(error) = validate_root_ca_record(&root_ca) {
+            self.audit_service
+                .record_failure(
+                    &context,
+                    AuditAction::CaSignIntermediate,
+                    "Active Root CA certificate metadata validation failed".into(),
+                )
+                .await?;
+            return Err(AppError::crypto_error(format!(
+                "Root CA record validation failed: {error}"
+            )));
+        }
+
+        let req = kms_core::hsm::protocol::HsmRequest::SignIntermediateCa {
+            ca_tag: input.ca_tag.clone(),
+            csr_pem: input.csr_pem.clone(),
+            root_certificate_pem: root_ca.certificate_pem.clone(),
+            validity_seconds: input.validity_seconds,
+        };
 
         let response = match crate::hsm::client::send_hsm_request(
             &state.settings.crypto.hsm_socket_path,
@@ -119,14 +151,17 @@ where
                         AuditAction::CaSignIntermediate,
                         Some(json!({
                             "ca_tag": input.ca_tag,
-                            "validity_days": input.validity_days,
+                            "validity_seconds": input.validity_seconds,
                             "csr_pem_len": input.csr_pem.len(),
                             "certificate_pem_len": certificate_pem.len(),
                         })),
                     )
                     .await?;
 
-                Ok(SignIntermediateCaOutput { certificate_pem })
+                Ok(SignIntermediateCaOutput {
+                    certificate_pem,
+                    root_certificate_pem: root_ca.certificate_pem,
+                })
             }
             kms_core::hsm::protocol::HsmResponse::Error { .. } => {
                 self.audit_service

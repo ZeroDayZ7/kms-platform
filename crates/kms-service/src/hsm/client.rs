@@ -63,9 +63,16 @@ pub async fn load_root_ca(
     socket_path: &str,
     ca_tag: &str,
     encrypted_private_key: &[u8],
+    certificate_pem: &str,
     timeout: Option<Duration>,
 ) -> AppResult<()> {
-    core_load_root_ca(socket_path, ca_tag, encrypted_private_key, timeout)
-        .await
-        .map_err(Into::into)
+    core_load_root_ca(
+        socket_path,
+        ca_tag,
+        encrypted_private_key,
+        certificate_pem,
+        timeout,
+    )
+    .await
+    .map_err(Into::into)
 }

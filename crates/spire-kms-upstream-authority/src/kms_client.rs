@@ -18,7 +18,7 @@ const KMS_TIMEOUT: Duration = Duration::from_secs(15);
 pub struct KmsSignRequest {
     pub csr_pem: String,
     pub ca_tag: String,
-    pub validity_days: u32,
+    pub validity_seconds: u32,
     pub caller_service: String,
 }
 
@@ -215,7 +215,7 @@ mod tests {
         let req = KmsSignRequest {
             csr_pem: "test-csr".to_string(),
             ca_tag: "root".to_string(),
-            validity_days: 365,
+            validity_seconds: 365 * 86_400,
             caller_service: "spire".to_string(),
         };
 

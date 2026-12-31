@@ -7,6 +7,12 @@ allowed_access = [
     { target_service = "hmac-gateway-auth", algorithm = "HmacSha256", access_level = "SecretKey", preload = false }
 ]
 
+[acl.services.kms-service]
+service_id = "kms-service"
+secret = "kms-service-internal-startup-restore-principal-64-bytes"
+allowed_actions = ["CaLoad"]
+allowed_access = []
+
 [acl.services.kms-system]
 service_id = "kms-system"
 secret = "super-long-random-secret-for-kms-system-hmac-64-bytes"

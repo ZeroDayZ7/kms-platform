@@ -43,7 +43,7 @@ impl spire::server::upstreamauthority::v1::upstream_authority_server::UpstreamAu
                 caller_service: actor,
                 ca_tag: "root".to_string(),
                 csr_pem,
-                validity_days: 3650,
+                validity_seconds: 365 * 86_400,
             },
         )
         .await

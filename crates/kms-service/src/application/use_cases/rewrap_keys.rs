@@ -683,11 +683,17 @@ mod tests {
             &self,
             _ca_tag: &str,
             _algorithm: &str,
+            _not_after_unix: i64,
         ) -> AppResult<GeneratedRootCa> {
             Err(AppError::Internal("unused test method".into()))
         }
 
-        async fn load_root_ca(&self, _ca_tag: &str, _encrypted: &[u8]) -> AppResult<()> {
+        async fn load_root_ca(
+            &self,
+            _ca_tag: &str,
+            _encrypted: &[u8],
+            _certificate_pem: &str,
+        ) -> AppResult<()> {
             Err(AppError::Internal("unused test method".into()))
         }
     }

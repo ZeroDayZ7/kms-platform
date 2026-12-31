@@ -1935,6 +1935,7 @@ dependencies = [
  "pem 3.0.6",
  "pkcs8 0.10.2",
  "rand 0.8.8",
+ "rcgen",
  "reqwest",
  "rustls",
  "rustls-webpki",
@@ -1945,6 +1946,7 @@ dependencies = [
  "subtle",
  "tempfile",
  "thiserror 2.0.24",
+ "time",
  "tokio",
  "tokio-rustls",
  "tokio-util",
@@ -1957,6 +1959,7 @@ dependencies = [
  "url",
  "uuid",
  "x25519-dalek",
+ "x509-parser",
  "zeroize",
 ]
 
@@ -3451,6 +3454,7 @@ dependencies = [
  "pem 3.0.6",
  "prost",
  "protoc-bin-vendored",
+ "rcgen",
  "serde",
  "serde_json",
  "tokio",
@@ -3460,6 +3464,7 @@ dependencies = [
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "x509-parser",
 ]
 
 [[package]]

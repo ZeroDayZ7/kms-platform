@@ -11,7 +11,11 @@ use crate::{
             service::AuditService,
         },
         crypto::KmsCryptoService,
-        keys::{models::ServiceId, repository::RootCaRepository},
+        keys::{
+            models::ServiceId,
+            repository::RootCaRepository,
+            root_ca::{is_valid_ca_tag, validate_root_ca_record},
+        },
     },
     errors::{AppError, AppResult},
 };
@@ -69,20 +73,9 @@ where
                 .await?;
             return Err(AppError::Forbidden);
         }
-        if input.ca_tag.trim().is_empty() {
-            return Err(AppError::ValidationError("CA tag must not be empty".into()));
+        if !is_valid_ca_tag(&input.ca_tag) {
+            return Err(AppError::ValidationError("Invalid Root CA tag".into()));
         }
-
-        let encrypted = match input.encrypted_private_key {
-            Some(encrypted) => encrypted,
-            None => {
-                self.repository
-                    .loadable_private_key_by_tag(&input.ca_tag)
-                    .await?
-                    .ok_or_else(|| AppError::NotFound("Loadable Root CA not found".into()))?
-                    .encrypted_private_key
-            }
-        };
 
         self.audit_service
             .record_started(
@@ -92,9 +85,33 @@ where
             )
             .await?;
 
+        let record = match self.repository.active_by_tag(&input.ca_tag).await? {
+            Some(record) => record,
+            None => {
+                self.record_failure(&context).await;
+                return Err(AppError::NotFound("Loadable Root CA not found".into()));
+            }
+        };
+        if let Err(error) = validate_root_ca_record(&record) {
+            self.record_failure(&context).await;
+            return Err(AppError::crypto_error(format!(
+                "Root CA record validation failed: {error}"
+            )));
+        }
+        let encrypted = match input.encrypted_private_key {
+            Some(encrypted) if encrypted == record.encrypted_private_key => encrypted,
+            Some(_) => {
+                self.record_failure(&context).await;
+                return Err(AppError::ValidationError(
+                    "Explicit Root CA envelope does not match the active record".into(),
+                ));
+            }
+            None => record.encrypted_private_key.clone(),
+        };
+
         if let Err(error) = self
             .crypto_service
-            .load_root_ca(&input.ca_tag, &encrypted)
+            .load_root_ca(&input.ca_tag, &encrypted, &record.certificate_pem)
             .await
         {
             self.record_failure(&context).await;

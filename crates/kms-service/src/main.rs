@@ -18,6 +18,7 @@ use kms_service::domain::{
         models::{AuditAction, AuditLog, AuditStatus},
     },
     keys::models::{KeyAlgorithm, ServiceId},
+    keys::repository::RootCaRepository,
 };
 use kms_service::infrastructure::postgres::PgAuditRepository;
 use kms_service::server::{self, state::AppState};
@@ -73,6 +74,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
             let startup_audit = PgAuditRepository::new(state.db.clone());
             prepare_vhsm_for_kms(&state, &startup_audit, &settings.crypto.hsm_socket_path).await?;
+            restore_active_root_ca(&state).await?;
             startup_audit
                 .record(AuditLog::new(
                     uuid::Uuid::now_v7(),
@@ -191,7 +193,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                             struct KmsSignRequest {
                                                 csr_pem: String,
                                                 ca_tag: String,
-                                                validity_days: u32,
+                                                validity_seconds: u32,
                                             }
 
                                             #[derive(serde::Serialize)]
@@ -226,7 +228,7 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                 caller_service: kms_service::domain::keys::models::ServiceId("spire".into()),
                                                 ca_tag: req.ca_tag.clone(),
                                                 csr_pem: req.csr_pem.clone(),
-                                                validity_days: req.validity_days,
+                                                validity_seconds: req.validity_seconds,
                                             };
 
                                             let response = match usecase
@@ -235,7 +237,9 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                             {
                                                 Ok(out) => KmsSignResponse {
                                                     certificate_pem: out.certificate_pem,
-                                                    root_certificate_pem: None,
+                                                    root_certificate_pem: Some(
+                                                        out.root_certificate_pem,
+                                                    ),
                                                 },
                                                 Err(err) => {
                                                     tracing::error!(error = ?err, "SignIntermediateCa use case failed");
@@ -408,6 +412,36 @@ async fn prepare_vhsm_for_kms(
     wait_for_vhsm_unsealed(hsm_socket_path)
         .await
         .context("vHSM is not authorized for cryptographic operations")?;
+    Ok(())
+}
+
+async fn restore_active_root_ca(state: &AppState) -> anyhow::Result<()> {
+    let ca_tag = std::env::var("KMS_CA_TAG").unwrap_or_else(|_| "root".to_string());
+    match state
+        .root_ca_repo
+        .active_by_tag(&ca_tag)
+        .await
+        .context("Could not look up configured active Root CA during startup")?
+    {
+        Some(_) => {
+            state
+                .use_cases
+                .load_root_ca
+                .execute(kms_service::application::use_cases::LoadRootCaInput {
+                    caller_service: ServiceId("kms-service".into()),
+                    ca_tag: ca_tag.clone(),
+                    encrypted_private_key: None,
+                })
+                .await
+                .map_err(|error| {
+                    anyhow::anyhow!("Configured Root CA '{ca_tag}' failed startup restore: {error}")
+                })?;
+            info!(ca_tag = %ca_tag, "Restored the active Root CA into vHSM; no CA was generated");
+        }
+        None => {
+            tracing::warn!(ca_tag = %ca_tag, "No active, unexpired Root CA exists; startup will not generate one");
+        }
+    }
     Ok(())
 }
 

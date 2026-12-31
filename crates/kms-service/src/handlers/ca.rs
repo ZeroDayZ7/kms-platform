@@ -114,7 +114,7 @@ pub async fn post_sign_intermediate(
                 caller_service: caller,
                 ca_tag: payload.ca_tag,
                 csr_pem: payload.csr_pem,
-                validity_days: payload.validity_days,
+                validity_seconds: payload.validity_days.saturating_mul(86_400),
             },
         )
         .await

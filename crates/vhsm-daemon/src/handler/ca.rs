@@ -17,7 +17,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
         HsmRequest::InitRootCa {
             ca_tag,
             common_name,
-            validity_days,
+            not_after_unix,
             algorithm,
         } => {
             if algorithm.trim() != "ECDSA_P256" {
@@ -27,7 +27,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                 };
             }
             let (private_bytes, public_key, cert_pem) =
-                match super::build_root_ca_certificate_pem(&ca_tag, &common_name, validity_days) {
+                match super::build_root_ca_certificate_pem(&ca_tag, &common_name, not_after_unix) {
                     Ok(material) => material,
                     Err(message) => return HsmResponse::Error { code: 500, message },
                 };
@@ -61,6 +61,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
         HsmRequest::LoadRootCa {
             ca_tag,
             encrypted_private_key,
+            certificate_pem,
         } => {
             let metadata = match crypto::inspect_key_envelope(&encrypted_private_key) {
                 Ok(metadata) => metadata,
@@ -98,17 +99,21 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                     }
                 };
             drop(guard);
-            state
-                .write()
-                .await
-                .active_ca_keys
-                .insert(ca_tag, Zeroizing::new(decrypted.to_vec()));
+            if let Err(message) = super::validate_loaded_root_ca_certificate(
+                &ca_tag,
+                &certificate_pem,
+                decrypted.as_ref(),
+            ) {
+                return HsmResponse::Error { code: 422, message };
+            }
+            state.write().await.active_ca_keys.insert(ca_tag, decrypted);
             HsmResponse::MasterKeyInitialized
         }
         HsmRequest::SignIntermediateCa {
             ca_tag,
             csr_pem,
-            validity_days,
+            root_certificate_pem,
+            validity_seconds,
         } => {
             let guard = state.read().await;
             let key = guard.active_ca_keys.get(&ca_tag).cloned();
@@ -131,7 +136,12 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                             message: "CSR signature verification failed".into(),
                         };
                     }
-                    match super::build_and_sign_certificate(&key, &csr_der, validity_days, true) {
+                    match super::build_and_sign_certificate(
+                        &key,
+                        &csr_der,
+                        &root_certificate_pem,
+                        validity_seconds,
+                    ) {
                         Ok(certificate_pem) => HsmResponse::SignedIntermediate { certificate_pem },
                         Err(message) => HsmResponse::Error { code: 500, message },
                     }
@@ -157,11 +167,14 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                     message: format!("Unsupported algorithm: {algorithm}"),
                 };
             }
-            let (private_bytes, public_key, cert_pem) =
-                match super::build_root_ca_certificate_pem("root", "kms-root-ca", 365 * 20) {
-                    Ok(material) => material,
-                    Err(message) => return HsmResponse::Error { code: 500, message },
-                };
+            let (private_bytes, public_key, cert_pem) = match super::build_root_ca_certificate_pem(
+                "root",
+                "kms-root-ca",
+                (time::OffsetDateTime::now_utc() + time::Duration::days(365 * 20)).unix_timestamp(),
+            ) {
+                Ok(material) => material,
+                Err(message) => return HsmResponse::Error { code: 500, message },
+            };
             let private_bytes = Zeroizing::new(private_bytes);
             let version = guard.active_key_version;
             let metadata = EnvelopeMetadata::new(

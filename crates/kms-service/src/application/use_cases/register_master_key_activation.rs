@@ -239,10 +239,10 @@ mod tests {
         ) -> AppResult<GeneratedDataKey> {
             unreachable!("unused")
         }
-        async fn generate_root_ca(&self, _: &str, _: &str) -> AppResult<GeneratedRootCa> {
+        async fn generate_root_ca(&self, _: &str, _: &str, _: i64) -> AppResult<GeneratedRootCa> {
             unreachable!("unused")
         }
-        async fn load_root_ca(&self, _: &str, _: &[u8]) -> AppResult<()> {
+        async fn load_root_ca(&self, _: &str, _: &[u8], _: &str) -> AppResult<()> {
             unreachable!("unused")
         }
         async fn encrypt(&self, _: &[u8], _: CiphertextContext) -> AppResult<EncryptedEnvelope> {
