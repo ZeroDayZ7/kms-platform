@@ -31,7 +31,6 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                     Ok(material) => material,
                     Err(message) => return HsmResponse::Error { code: 500, message },
                 };
-            let private_bytes = Zeroizing::new(private_bytes);
             let guard = state.read().await;
             let Some(root_key) = guard.master_key.as_ref() else {
                 return HsmResponse::Error {
@@ -116,8 +115,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
             validity_seconds,
         } => {
             let guard = state.read().await;
-            let key = guard.active_ca_keys.get(&ca_tag).cloned();
-            drop(guard);
+            let key = guard.active_ca_keys.get(&ca_tag);
             let Some(key) = key else {
                 return HsmResponse::Error {
                     code: 404,
@@ -137,7 +135,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                         };
                     }
                     match super::build_and_sign_certificate(
-                        &key,
+                        key.as_ref(),
                         &csr_der,
                         &root_certificate_pem,
                         validity_seconds,
@@ -175,7 +173,6 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                 Ok(material) => material,
                 Err(message) => return HsmResponse::Error { code: 500, message },
             };
-            let private_bytes = Zeroizing::new(private_bytes);
             let version = guard.active_key_version;
             let metadata = EnvelopeMetadata::new(
                 "master_key",
@@ -201,8 +198,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
             tbs,
         } => {
             let guard = state.read().await;
-            let key = guard.active_ca_keys.get(&ca_tag).cloned();
-            drop(guard);
+            let key = guard.active_ca_keys.get(&ca_tag);
             let Some(key) = key else {
                 return HsmResponse::Error {
                     code: 404,
@@ -218,7 +214,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                     message: "Unsupported signing algorithm".into(),
                 };
             }
-            let sk_array: [u8; 32] = match key.as_slice().try_into() {
+            let sk_array = Zeroizing::new(match <[u8; 32]>::try_from(key.as_slice()) {
                 Ok(value) => value,
                 Err(_) => {
                     return HsmResponse::Error {
@@ -226,8 +222,8 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
                         message: "Invalid CA private key length".into(),
                     };
                 }
-            };
-            let signing_key = match p256::ecdsa::SigningKey::from_bytes(&sk_array) {
+            });
+            let signing_key = match p256::ecdsa::SigningKey::from_bytes(&*sk_array) {
                 Ok(key) => key,
                 Err(_) => {
                     return HsmResponse::Error {

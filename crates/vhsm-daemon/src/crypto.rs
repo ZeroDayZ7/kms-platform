@@ -78,7 +78,7 @@ pub fn reconstruct_master_key(shares: &[(u8, String)]) -> Result<Zeroizing<Vec<u
         .iter_mut()
         .for_each(|share| share.value.zeroize());
 
-    let recovered = Zeroizing::new(recovered_raw?);
+    let recovered = recovered_raw?;
     if recovered.len() != 32 {
         return Err("Recovered master key must be 32 bytes".to_string());
     }

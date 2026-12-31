@@ -248,7 +248,11 @@ mod tests {
         async fn encrypt(&self, _: &[u8], _: CiphertextContext) -> AppResult<EncryptedEnvelope> {
             unreachable!("unused")
         }
-        async fn decrypt(&self, _: &EncryptedEnvelope, _: CiphertextContext) -> AppResult<Vec<u8>> {
+        async fn decrypt(
+            &self,
+            _: &EncryptedEnvelope,
+            _: CiphertextContext,
+        ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
             unreachable!("unused")
         }
         async fn current_master_key_version(&self) -> AppResult<i32> {

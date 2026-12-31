@@ -122,36 +122,65 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
             // connections before SPIRE plugin attempts to connect.
             #[cfg(unix)]
             {
-                use std::os::unix::fs::PermissionsExt;
+                if !cfg!(target_os = "linux") {
+                    anyhow::bail!("KMS UDS peer authentication requires Linux SO_PEERCRED");
+                }
+                use kms_core::hsm::peer::{parse_allowed_uids, peer_uid};
+                use std::os::unix::fs::{FileTypeExt, PermissionsExt};
                 use std::path::Path;
                 use tokio::net::UnixListener;
+                use tokio::sync::Semaphore;
+                use tokio::time::{Duration, timeout};
+
+                const MAX_SPIRE_FRAME_SIZE: usize = 1024 * 1024;
+                const SPIRE_IO_TIMEOUT: Duration = Duration::from_secs(5);
+                const MAX_SPIRE_CONNECTIONS: usize = 16;
 
                 // Read socket path from env (dev compose sets KMS_GRPC_SOCKET), fallback to /run/kms/kms.sock
                 let socket_path = std::env::var("KMS_GRPC_SOCKET")
                     .unwrap_or_else(|_| "/run/kms/kms.sock".to_string());
 
                 if let Some(parent) = Path::new(&socket_path).parent() {
-                    if let Err(err) = tokio::fs::create_dir_all(parent).await {
-                        tracing::warn!(error = ?err, "Failed to create parent dir for KMS socket: {}", parent.display());
-                    }
+                    tokio::fs::create_dir_all(parent).await.with_context(|| {
+                        format!("Failed to create KMS socket directory {}", parent.display())
+                    })?;
+                    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o770))
+                        .with_context(|| {
+                            format!("Failed to secure KMS socket directory {}", parent.display())
+                        })?;
                 }
 
                 if Path::new(&socket_path).exists() {
-                    // Best-effort remove stale socket file
-                    if let Err(err) = tokio::fs::remove_file(&socket_path).await {
-                        tracing::warn!(error = ?err, "Failed to remove existing KMS socket file {}", socket_path);
+                    let metadata = std::fs::symlink_metadata(&socket_path).with_context(|| {
+                        format!("Could not inspect existing KMS socket path {socket_path}")
+                    })?;
+                    if !metadata.file_type().is_socket() {
+                        anyhow::bail!(
+                            "Refusing to remove non-socket path at configured KMS socket location"
+                        );
                     }
+                    tokio::fs::remove_file(&socket_path)
+                        .await
+                        .with_context(|| {
+                            format!("Failed to remove stale KMS socket {socket_path}")
+                        })?;
                 }
 
                 match UnixListener::bind(&socket_path) {
                     Ok(listener) => {
                         // Only the KMS app group (GID 10001) may invoke the SPIRE signing bridge.
-                        if let Err(err) = std::fs::set_permissions(
+                        std::fs::set_permissions(
                             &socket_path,
                             std::fs::Permissions::from_mode(0o660),
-                        ) {
-                            tracing::warn!(error = ?err, "Failed to set permissions on KMS socket {}", socket_path);
-                        }
+                        )
+                        .with_context(|| format!("Failed to secure KMS socket {socket_path}"))?;
+                        let allowed_uids = parse_allowed_uids(
+                            std::env::var("KMS_SPIRE_ALLOWED_UIDS").ok().as_deref(),
+                            // SAFETY: geteuid has no preconditions and returns the process effective UID.
+                            unsafe { libc::geteuid() },
+                        )
+                        .map_err(anyhow::Error::msg)?;
+                        let semaphore = Arc::new(Semaphore::new(MAX_SPIRE_CONNECTIONS));
 
                         tracing::info!(socket = %socket_path, "KMS UDS listener bound");
 
@@ -161,31 +190,87 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                             loop {
                                 match listener.accept().await {
                                     Ok((mut stream, _)) => {
+                                        let uid = match peer_uid(&stream) {
+                                            Ok(uid) if allowed_uids.contains(&uid) => uid,
+                                            Ok(uid) => {
+                                                tracing::warn!(
+                                                    peer_uid = uid,
+                                                    "Rejected unauthorized SPIRE UDS peer"
+                                                );
+                                                continue;
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(error = %error, "Could not authenticate SPIRE UDS peer; rejecting connection");
+                                                continue;
+                                            }
+                                        };
+                                        let permit = match Arc::clone(&semaphore)
+                                            .try_acquire_owned()
+                                        {
+                                            Ok(permit) => permit,
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    peer_uid = uid,
+                                                    "Rejected SPIRE UDS peer: concurrency limit reached"
+                                                );
+                                                continue;
+                                            }
+                                        };
                                         let state_conn = state_for_uds.clone();
                                         tokio::spawn(async move {
                                             use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                                            let _permit = permit;
 
                                             // Read 4-byte BE length
                                             let mut len_buf = [0u8; 4];
-                                            if let Err(err) = stream.read_exact(&mut len_buf).await
+                                            match timeout(
+                                                SPIRE_IO_TIMEOUT,
+                                                stream.read_exact(&mut len_buf),
+                                            )
+                                            .await
                                             {
-                                                tracing::warn!(error = ?err, "failed to read frame length from KMS UDS client");
-                                                return;
+                                                Ok(Ok(_)) => {}
+                                                Ok(Err(error)) => {
+                                                    tracing::warn!(peer_uid = uid, error = %error, "KMS UDS frame header read failed");
+                                                    return;
+                                                }
+                                                Err(_) => {
+                                                    tracing::warn!(
+                                                        peer_uid = uid,
+                                                        "KMS UDS frame header read timed out"
+                                                    );
+                                                    return;
+                                                }
                                             }
                                             let len = u32::from_be_bytes(len_buf) as usize;
                                             // Limit sanity check
-                                            if len > 10 * 1024 * 1024 {
+                                            if len > MAX_SPIRE_FRAME_SIZE {
                                                 tracing::warn!(
                                                     len,
                                                     "KMS UDS request too large, rejecting"
                                                 );
                                                 return;
                                             }
-                                            let mut payload = vec![0u8; len];
-                                            if let Err(err) = stream.read_exact(&mut payload).await
+                                            let mut payload =
+                                                zeroize::Zeroizing::new(vec![0u8; len]);
+                                            match timeout(
+                                                SPIRE_IO_TIMEOUT,
+                                                stream.read_exact(&mut payload),
+                                            )
+                                            .await
                                             {
-                                                tracing::warn!(error = ?err, "failed to read payload from KMS UDS client");
-                                                return;
+                                                Ok(Ok(_)) => {}
+                                                Ok(Err(error)) => {
+                                                    tracing::warn!(peer_uid = uid, error = %error, "KMS UDS request body read failed");
+                                                    return;
+                                                }
+                                                Err(_) => {
+                                                    tracing::warn!(
+                                                        peer_uid = uid,
+                                                        "KMS UDS request body read timed out"
+                                                    );
+                                                    return;
+                                                }
                                             }
 
                                             // Try to deserialize plugin KMS sign request
@@ -202,15 +287,17 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                 root_certificate_pem: Option<String>,
                                             }
 
-                                            let req: KmsSignRequest = match serde_json::from_slice(
-                                                &payload,
-                                            ) {
-                                                Ok(r) => r,
-                                                Err(err) => {
-                                                    tracing::warn!(error = ?err, "failed to deserialize KMS sign request from UDS client");
-                                                    return;
-                                                }
-                                            };
+                                            let req: KmsSignRequest =
+                                                match serde_json::from_slice(&payload) {
+                                                    Ok(r) => r,
+                                                    Err(_) => {
+                                                        tracing::warn!(
+                                                            peer_uid = uid,
+                                                            "Rejected malformed KMS signing request"
+                                                        );
+                                                        return;
+                                                    }
+                                                };
 
                                             // Execute SignIntermediateCa use case
                                             let audit_repo =
@@ -226,8 +313,8 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                 // The OS-protected UDS is dedicated to the SPIRE server. Never
                                                 // accept an ACL principal from the request payload.
                                                 caller_service: kms_service::domain::keys::models::ServiceId("spire".into()),
-                                                ca_tag: req.ca_tag.clone(),
-                                                csr_pem: req.csr_pem.clone(),
+                                                ca_tag: req.ca_tag,
+                                                csr_pem: req.csr_pem,
                                                 validity_seconds: req.validity_seconds,
                                             };
 
@@ -241,18 +328,34 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                                                         out.root_certificate_pem,
                                                     ),
                                                 },
-                                                Err(err) => {
-                                                    tracing::error!(error = ?err, "SignIntermediateCa use case failed");
-                                                    // return an error response encoded as JSON HsmResponse::Error-like
-                                                    let err_resp = kms_core::hsm::protocol::HsmResponse::Error { code: 500, message: format!("SignIntermediateCa failed: {}", err) };
+                                                Err(_err) => {
+                                                    tracing::warn!(
+                                                        peer_uid = uid,
+                                                        "KMS rejected SPIRE CA signing request"
+                                                    );
+                                                    let err_response =
+                                                        kms_core::hsm::protocol::HsmResponse::Error {
+                                                            code: 500,
+                                                            message: "CA signing request failed".into(),
+                                                        };
                                                     if let Ok(err_payload) =
-                                                        serde_json::to_vec(&err_resp)
+                                                        serde_json::to_vec(&err_response)
                                                     {
-                                                        let frame_len = (err_payload.len() as u32)
-                                                            .to_be_bytes();
-                                                        let _ = stream.write_all(&frame_len).await;
-                                                        let _ =
-                                                            stream.write_all(&err_payload).await;
+                                                        let mut frame = zeroize::Zeroizing::new(
+                                                            Vec::with_capacity(
+                                                                4 + err_payload.len(),
+                                                            ),
+                                                        );
+                                                        frame.extend_from_slice(
+                                                            &(err_payload.len() as u32)
+                                                                .to_be_bytes(),
+                                                        );
+                                                        frame.extend_from_slice(&err_payload);
+                                                        let _ = timeout(
+                                                            SPIRE_IO_TIMEOUT,
+                                                            stream.write_all(&frame),
+                                                        )
+                                                        .await;
                                                     }
                                                     return;
                                                 }
@@ -260,22 +363,40 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
 
                                             // Serialize and respond
                                             let res_payload = match serde_json::to_vec(&response) {
-                                                Ok(p) => p,
-                                                Err(err) => {
-                                                    tracing::error!(error = ?err, "failed to serialize KMS sign response");
+                                                Ok(p) if p.len() <= MAX_SPIRE_FRAME_SIZE => {
+                                                    zeroize::Zeroizing::new(p)
+                                                }
+                                                Ok(_) => {
+                                                    tracing::warn!(
+                                                        peer_uid = uid,
+                                                        "KMS signing response exceeds frame limit"
+                                                    );
+                                                    return;
+                                                }
+                                                Err(_) => {
+                                                    tracing::error!(
+                                                        peer_uid = uid,
+                                                        "Could not serialize KMS signing response"
+                                                    );
                                                     return;
                                                 }
                                             };
 
                                             let frame_len =
                                                 (res_payload.len() as u32).to_be_bytes();
-                                            if let Err(err) = stream.write_all(&frame_len).await {
-                                                tracing::warn!(error = ?err, "failed to write response length to KMS UDS client");
-                                                return;
-                                            }
-                                            if let Err(err) = stream.write_all(&res_payload).await {
-                                                tracing::warn!(error = ?err, "failed to write response payload to KMS UDS client");
-                                                return;
+                                            let mut frame = zeroize::Zeroizing::new(
+                                                Vec::with_capacity(4 + res_payload.len()),
+                                            );
+                                            frame.extend_from_slice(&frame_len);
+                                            frame.extend_from_slice(&res_payload);
+                                            if timeout(SPIRE_IO_TIMEOUT, stream.write_all(&frame))
+                                                .await
+                                                .is_err()
+                                            {
+                                                tracing::warn!(
+                                                    peer_uid = uid,
+                                                    "KMS signing response write failed or timed out"
+                                                );
                                             }
                                         });
                                     }
@@ -287,8 +408,10 @@ async fn run_command(cli: Cli) -> anyhow::Result<()> {
                             }
                         });
                     }
-                    Err(err) => {
-                        tracing::warn!(error = ?err, "Failed to bind KMS UDS socket at {}", socket_path)
+                    Err(error) => {
+                        return Err(error).with_context(|| {
+                            format!("Failed to bind KMS UDS socket at {socket_path}")
+                        });
                     }
                 }
             }

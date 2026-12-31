@@ -475,7 +475,7 @@ mod tests {
             &self,
             _encrypted: &EncryptedEnvelope,
             _context: kms_core::crypto::envelope::CiphertextContext,
-        ) -> AppResult<Vec<u8>> {
+        ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
             Err(AppError::Internal("unused test method".into()))
         }
         async fn current_master_key_version(&self) -> AppResult<i32> {

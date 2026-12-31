@@ -4,6 +4,7 @@ use rand::RngCore;
 use rand::rngs::OsRng;
 use std::sync::Arc;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret};
+use zeroize::Zeroizing;
 
 use crate::{
     domain::crypto::{
@@ -28,7 +29,7 @@ impl VhsmCryptoService {
     pub async fn generate_credential(
         &self,
         password_length: usize,
-    ) -> AppResult<(String, String, Vec<u8>, i32)> {
+    ) -> AppResult<(String, Zeroizing<String>, Vec<u8>, i32)> {
         let (credential_id, password_b64, wrapped, key_version) =
             self.client.generate_credential(password_length).await?;
         Ok((credential_id, password_b64, wrapped, key_version as i32))
@@ -38,7 +39,7 @@ impl VhsmCryptoService {
         &self,
         ciphertext: &[u8],
         context: CiphertextContext,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<Zeroizing<Vec<u8>>> {
         let plaintext = self.client.decrypt(ciphertext, context).await?;
         Ok(plaintext)
     }
@@ -61,9 +62,10 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
                 )
             })?;
 
+        let private_key_bytes = Zeroizing::new(signing_key.to_bytes());
         Ok(RawKeyPair {
             public_key_pem,
-            private_key_bytes: SecretBytes::new(signing_key.to_bytes().to_vec()),
+            private_key_bytes: SecretBytes::new(private_key_bytes.to_vec()),
         })
     }
 
@@ -78,18 +80,19 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
             public.as_bytes().to_vec(),
         ));
 
+        let private_key_bytes = Zeroizing::new(secret.to_bytes());
         Ok(RawKeyPair {
             public_key_pem,
-            private_key_bytes: SecretBytes::new(secret.to_bytes().to_vec()),
+            private_key_bytes: SecretBytes::new(private_key_bytes.to_vec()),
         })
     }
 
     //#region generate_symmetric_key
     fn generate_symmetric_key(&self) -> AppResult<RawKeyPair> {
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         let mut rng = OsRng;
 
-        rng.try_fill_bytes(&mut key_bytes)
+        rng.try_fill_bytes(key_bytes.as_mut())
             .map_err(|e| AppError::crypto_error_with_source(format!("RNG error: {e}"), e))?;
 
         Ok(RawKeyPair {
@@ -109,9 +112,9 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
             ));
         }
 
-        let mut key_bytes = [0u8; 32];
+        let mut key_bytes = Zeroizing::new([0u8; 32]);
         let mut rng = OsRng;
-        rng.try_fill_bytes(&mut key_bytes)
+        rng.try_fill_bytes(key_bytes.as_mut())
             .map_err(|e| AppError::crypto_error_with_source(format!("RNG error: {e}"), e))?;
 
         let plaintext = SecretBytes::new(key_bytes.to_vec());
@@ -176,7 +179,7 @@ impl KmsCryptoServiceTrait for VhsmCryptoService {
         &self,
         encrypted: &EncryptedEnvelope,
         context: CiphertextContext,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<Zeroizing<Vec<u8>>> {
         let (plaintext, decrypted_version) = self
             .client
             .decrypt_with_version(

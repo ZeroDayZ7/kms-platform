@@ -210,10 +210,12 @@ impl IssueAgentCredentialUseCase {
             "Target connection string was decrypted successfully"
         );
 
-        let admin_conn = match String::from_utf8(admin_conn_bytes) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::error!(operation = "[DBG] target_conn_not_utf8", target_service = %input.target_service, target_id = %target_id, err = ?e, "Decrypted target connection string is not valid UTF-8");
+        let mut admin_conn_bytes = admin_conn_bytes;
+        let admin_conn = match String::from_utf8(std::mem::take(&mut *admin_conn_bytes)) {
+            Ok(s) => zeroize::Zeroizing::new(s),
+            Err(error) => {
+                let _invalid_plaintext = zeroize::Zeroizing::new(error.into_bytes());
+                tracing::error!(operation = "target_conn_not_utf8", target_service = %input.target_service, target_id = %target_id, "Decrypted target connection string is not valid UTF-8");
                 return Err(AppError::crypto_error(
                     "Decrypted target connection string is not valid UTF-8",
                 ));
@@ -611,7 +613,7 @@ pub async fn generate_secure_credential(
     Ok(GeneratedCredentialBlob {
         credential_id: uuid,
         username: username.to_string(),
-        plaintext_password: zeroize::Zeroizing::new(password_b64),
+        plaintext_password: password_b64,
     })
 }
 

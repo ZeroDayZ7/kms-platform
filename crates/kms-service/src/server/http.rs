@@ -138,7 +138,7 @@ async fn build_mtls_server_config_async(
                 std::fs::read(&key_path),
                 std::fs::read(&bundle_path),
             ) {
-                (Ok(cp), Ok(kp), Ok(bp)) => (cp, kp, bp),
+                (Ok(cp), Ok(kp), Ok(bp)) => (cp, zeroize::Zeroizing::new(kp), bp),
                 _ => {
                     // fallback to Workload API
                     let snapshot = provider.fetch_identity().await?;

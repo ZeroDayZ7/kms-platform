@@ -2,7 +2,7 @@ use crate::errors::AppResult;
 use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub enum KeyAlgorithm {
@@ -51,7 +51,7 @@ impl fmt::Display for KeyAlgorithm {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct GeneratedDataKey {
     pub algorithm: KeyAlgorithm,
     pub plaintext: SecretBytes,
@@ -101,8 +101,8 @@ impl SecretBytes {
     }
 
     //#region into_vec
-    pub fn into_vec(&self) -> Vec<u8> {
-        self.0.clone()
+    pub fn into_vec(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(&mut self.0))
     }
 
     //#region clone_secret
@@ -134,7 +134,7 @@ impl Zeroize for SecretBytes {
     }
 }
 
-#[derive(Clone, ZeroizeOnDrop, Serialize, Deserialize)]
+#[derive(Clone, ZeroizeOnDrop, Deserialize)]
 #[serde(transparent)]
 pub struct SecretString(String);
 
@@ -147,8 +147,8 @@ impl SecretString {
         &self.0
     }
 
-    pub fn into_string(self) -> String {
-        self.0.clone()
+    pub fn into_string(mut self) -> Zeroizing<String> {
+        Zeroizing::new(std::mem::take(&mut self.0))
     }
 }
 
@@ -224,7 +224,7 @@ pub trait KmsCryptoService: Send + Sync {
         &self,
         encrypted: &EncryptedEnvelope,
         context: CiphertextContext,
-    ) -> AppResult<Vec<u8>>;
+    ) -> AppResult<Zeroizing<Vec<u8>>>;
     //#region current_master_key_version
     async fn current_master_key_version(&self) -> AppResult<i32>;
 

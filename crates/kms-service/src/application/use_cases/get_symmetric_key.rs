@@ -31,7 +31,7 @@ pub struct GetSymmetricKeyOutput {
     pub service_id: ServiceId,
     pub algorithm: KeyAlgorithm,
     pub version: u32,
-    pub key_bytes: Vec<u8>,
+    pub key_bytes: zeroize::Zeroizing<Vec<u8>>,
 }
 
 pub struct GetSymmetricKeyUseCase<K, A>
@@ -151,7 +151,7 @@ where
                 service_id: input.target_service.clone(),
                 algorithm: input.algorithm,
                 version: key_entity.version,
-                key_bytes: cached_bytes,
+                key_bytes: zeroize::Zeroizing::new(cached_bytes),
             });
         }
 
@@ -178,7 +178,7 @@ where
                 input.algorithm,
                 key_entity.version,
                 key_entity.encrypted_private_key.master_key_version,
-                decrypted.clone(),
+                decrypted.to_vec(),
             );
         }
 

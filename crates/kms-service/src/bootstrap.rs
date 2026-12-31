@@ -167,7 +167,7 @@ where
                     key.algorithm,
                     key.version,
                     key.encrypted_private_key.master_key_version,
-                    plaintext,
+                    plaintext.to_vec(),
                 );
             }
         }
@@ -313,7 +313,7 @@ where
                     algorithm,
                     active_key.version,
                     active_key.encrypted_private_key.master_key_version,
-                    private_key,
+                    private_key.to_vec(),
                 );
                 info!(
                     service = %target_service.0,

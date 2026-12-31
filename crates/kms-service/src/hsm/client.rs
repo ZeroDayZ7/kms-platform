@@ -46,7 +46,7 @@ pub async fn decrypt_via_hsm(
     context: CiphertextContext,
     ciphertext: &[u8],
     timeout: Option<Duration>,
-) -> AppResult<Vec<u8>> {
+) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
     core_decrypt(
         socket_path,
         key_id,

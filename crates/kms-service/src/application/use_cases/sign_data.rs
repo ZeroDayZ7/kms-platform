@@ -1,7 +1,7 @@
 use ed25519_dalek::Signer;
 use serde_json::json;
 use std::sync::Arc;
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 use crate::{
     config::acl::{CompiledAcl, KeyAccessLevel, authorize_key_access},
@@ -159,14 +159,14 @@ where
             ));
         }
 
-        let mut private_key_bytes = if let Some(cached) = self.key_cache.with_key(
+        let private_key_bytes = if let Some(cached) = self.key_cache.with_key(
             &input.target_service,
             input.algorithm,
             key.version,
             current_master_key_version,
             |_, bytes| bytes.to_vec(),
         ) {
-            cached
+            Zeroizing::new(cached)
         } else {
             let bytes = match self
                 .crypto_service
@@ -195,14 +195,13 @@ where
                     input.algorithm,
                     key.version,
                     key.encrypted_private_key.master_key_version,
-                    bytes.clone(),
+                    bytes.to_vec(),
                 );
             }
             bytes
         };
 
         if private_key_bytes.len() < 32 {
-            private_key_bytes.zeroize();
             self.audit_service
                 .record_failure(
                     ctx,
@@ -214,14 +213,11 @@ where
             return Err(AppError::crypto_error("Invalid Ed25519 private key length"));
         }
 
-        let mut private_key_array = [0u8; 32];
+        let mut private_key_array = Zeroizing::new([0u8; 32]);
         private_key_array.copy_from_slice(&private_key_bytes[..32]);
 
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&private_key_array);
         let signature = signing_key.sign(&input.payload);
-
-        private_key_array.zeroize();
-        private_key_bytes.zeroize();
 
         let output_target_service = input.target_service.clone();
         let output_version = key.version;

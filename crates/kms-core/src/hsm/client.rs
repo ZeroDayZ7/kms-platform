@@ -1,6 +1,8 @@
 //crates/kms-core/src/hsm/client.rs
 
 use crate::crypto::envelope::CiphertextContext;
+#[cfg(unix)]
+use crate::hsm::protocol::zeroize_sensitive_request;
 use crate::hsm::protocol::{HsmRequest, HsmResponse};
 use std::time::Duration;
 use thiserror::Error;
@@ -41,7 +43,7 @@ use tokio::{
 pub const HSM_SOCKET_DEFAULT_PATH: &str = "/run/vhsm/vhsm.sock";
 
 #[cfg(any(unix, test))]
-const MAX_HSM_FRAME_SIZE: usize = 1024 * 1024; // 1 MiB, fail-closed
+pub const MAX_HSM_FRAME_SIZE: usize = 64 * 1024;
 
 #[cfg(any(unix, test))]
 //#region framed_message
@@ -61,7 +63,10 @@ pub fn framed_message(payload: &[u8]) -> HsmResult<Vec<u8>> {
 }
 
 #[cfg(unix)]
-async fn read_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> HsmResult<Vec<u8>> {
+async fn read_frame_with_timeout(
+    stream: &mut UnixStream,
+    timeout: Duration,
+) -> HsmResult<Zeroizing<Vec<u8>>> {
     let mut len_buf = [0u8; 4];
     tokio::time::timeout(timeout, stream.read_exact(&mut len_buf))
         .await
@@ -73,7 +78,7 @@ async fn read_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> 
         return Err(HsmClientError::InvalidFrame);
     }
 
-    let mut payload = vec![0u8; len];
+    let mut payload = Zeroizing::new(vec![0u8; len]);
     tokio::time::timeout(timeout, stream.read_exact(&mut payload))
         .await
         .map_err(|_| HsmClientError::Timeout)?
@@ -86,6 +91,34 @@ async fn read_frame_with_timeout(stream: &mut UnixStream, timeout: Duration) -> 
 pub async fn send_hsm_request(
     socket_path: &str,
     req: &HsmRequest,
+    timeout: Option<Duration>,
+) -> HsmResult<HsmResponse> {
+    let payload =
+        serde_json::to_vec(req).map_err(|err| HsmClientError::Serialization { source: err })?;
+    send_serialized_request(socket_path, payload, timeout).await
+}
+
+#[cfg(unix)]
+pub async fn send_hsm_request_owned(
+    socket_path: &str,
+    mut req: HsmRequest,
+    timeout: Option<Duration>,
+) -> HsmResult<HsmResponse> {
+    let payload = match serde_json::to_vec(&req) {
+        Ok(payload) => payload,
+        Err(source) => {
+            zeroize_sensitive_request(&mut req);
+            return Err(HsmClientError::Serialization { source });
+        }
+    };
+    zeroize_sensitive_request(&mut req);
+    send_serialized_request(socket_path, payload, timeout).await
+}
+
+#[cfg(unix)]
+async fn send_serialized_request(
+    socket_path: &str,
+    payload: Vec<u8>,
     timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
     let timeout = timeout.unwrap_or_else(|| Duration::from_secs(5));
@@ -102,10 +135,6 @@ pub async fn send_hsm_request(
         .map_err(|_| HsmClientError::Timeout)?
         .map_err(|err| HsmClientError::Io { source: err })?;
 
-    let payload =
-        serde_json::to_vec(req).map_err(|err| HsmClientError::Serialization { source: err })?;
-
-    // Ensure the serialized payload is zeroized after use
     let payload_z = Zeroizing::new(payload);
     let frame = framed_message(&*payload_z)?;
 
@@ -124,8 +153,8 @@ pub async fn send_hsm_request(
         .map_err(|err| HsmClientError::Serialization { source: err })?;
 
     match response {
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "HSM returned error {code}: {message}"
+        HsmResponse::Error { code, .. } => Err(HsmClientError::Remote(format!(
+            "HSM returned error code {code}"
         ))),
         _ => Ok(response),
     }
@@ -135,6 +164,15 @@ pub async fn send_hsm_request(
 pub async fn send_hsm_request(
     _socket_path: &str,
     _req: &HsmRequest,
+    _timeout: Option<Duration>,
+) -> HsmResult<HsmResponse> {
+    Err(HsmClientError::PlatformNotSupported)
+}
+
+#[cfg(not(unix))]
+pub async fn send_hsm_request_owned(
+    _socket_path: &str,
+    _req: HsmRequest,
     _timeout: Option<Duration>,
 ) -> HsmResult<HsmResponse> {
     Err(HsmClientError::PlatformNotSupported)
@@ -156,7 +194,7 @@ pub async fn encrypt_via_hsm(
         plaintext: plaintext.to_vec(),
     };
 
-    match send_hsm_request(socket_path, &req, timeout).await? {
+    match send_hsm_request_owned(socket_path, req, timeout).await? {
         HsmResponse::Encrypted {
             ciphertext,
             key_version: resp_version,
@@ -168,10 +206,10 @@ pub async fn encrypt_via_hsm(
             }
             Ok(ciphertext)
         }
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "HSM encryption failed ({code}): {message}"
-        ))),
-        _other => Err(HsmClientError::InvalidResponse),
+        mut other => {
+            crate::hsm::protocol::zeroize_sensitive_response(&mut other);
+            Err(HsmClientError::InvalidResponse)
+        }
     }
 }
 
@@ -182,7 +220,7 @@ pub async fn decrypt_via_hsm(
     context: CiphertextContext,
     ciphertext: &[u8],
     timeout: Option<Duration>,
-) -> HsmResult<Vec<u8>> {
+) -> HsmResult<Zeroizing<Vec<u8>>> {
     let requested = key_version;
     let req = HsmRequest::Decrypt {
         key_id: key_id.to_string(),
@@ -196,6 +234,7 @@ pub async fn decrypt_via_hsm(
             plaintext,
             key_version: resp_version,
         } => {
+            let plaintext = Zeroizing::new(plaintext);
             // Validate returned key version against requested version to prevent downgrade
             validate_key_version(requested, resp_version)?;
             if resp_version == 0 {
@@ -203,10 +242,10 @@ pub async fn decrypt_via_hsm(
             }
             Ok(plaintext)
         }
-        HsmResponse::Error { code, message } => Err(HsmClientError::Remote(format!(
-            "HSM decryption failed ({code}): {message}"
-        ))),
-        _other => Err(HsmClientError::InvalidResponse),
+        mut other => {
+            crate::hsm::protocol::zeroize_sensitive_response(&mut other);
+            Err(HsmClientError::InvalidResponse)
+        }
     }
 }
 
@@ -336,6 +375,69 @@ mod tests {
         let oversized = vec![0u8; MAX_HSM_FRAME_SIZE + 1];
         let err = framed_message(&oversized).unwrap_err();
         assert!(matches!(err, HsmClientError::InvalidFrame));
+    }
+
+    #[test]
+    fn framed_message_accepts_empty_and_exact_limit_payloads() {
+        assert_eq!(framed_message(&[]).unwrap(), [0, 0, 0, 0]);
+        let payload = vec![0x5a; MAX_HSM_FRAME_SIZE];
+        assert_eq!(
+            framed_message(&payload).unwrap().len(),
+            MAX_HSM_FRAME_SIZE + 4
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_reader_accepts_empty_and_exact_limit_frames() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer.write_all(&[0, 0, 0, 0]).await.unwrap();
+        assert!(
+            read_frame_with_timeout(&mut reader, Duration::from_secs(1))
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        let payload = vec![0x33; MAX_HSM_FRAME_SIZE];
+        writer
+            .write_all(&framed_message(&payload).unwrap())
+            .await
+            .unwrap();
+        let response = read_frame_with_timeout(&mut reader, Duration::from_secs(1))
+            .await
+            .unwrap();
+        assert_eq!(response.len(), MAX_HSM_FRAME_SIZE);
+        assert!(response.iter().all(|byte| *byte == 0x33));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn frame_reader_rejects_oversize_truncated_and_slow_frames() {
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer
+            .write_all(&((MAX_HSM_FRAME_SIZE as u32 + 1).to_be_bytes()))
+            .await
+            .unwrap();
+        assert!(matches!(
+            read_frame_with_timeout(&mut reader, Duration::from_secs(1)).await,
+            Err(HsmClientError::InvalidFrame)
+        ));
+
+        let (mut writer, mut reader) = UnixStream::pair().unwrap();
+        writer.write_all(&[0, 0, 0, 3, b'a']).await.unwrap();
+        drop(writer);
+        assert!(matches!(
+            read_frame_with_timeout(&mut reader, Duration::from_secs(1)).await,
+            Err(HsmClientError::Io { .. })
+        ));
+
+        let (_writer, mut reader) = UnixStream::pair().unwrap();
+        assert!(matches!(
+            read_frame_with_timeout(&mut reader, Duration::from_millis(1)).await,
+            Err(HsmClientError::Timeout)
+        ));
     }
 
     #[test]

@@ -3,7 +3,7 @@ use crate::crypto::keys::{KEY_SIZE, SecretKey};
 // (no direct anyhow::Context used here)
 use ssss::{SsssConfig, gen_shares, unlock};
 use thiserror::Error;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[derive(Error, Debug)]
 pub enum KmsCoreError {
@@ -17,7 +17,7 @@ pub enum KmsCoreError {
 
 pub type KmsError = KmsCoreError;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct SecretShare {
     pub index: u8,
     /// Hex-encoded payload (lowercase, even-length) representing the share bytes
@@ -73,11 +73,12 @@ pub fn split_secret(
         gen_shares(&config, secret).map_err(|e| KmsCoreError::Sss(e.to_string()))?;
 
     let mut shares = Vec::with_capacity(share_strings.len());
-    for (idx, raw_value) in share_strings.into_iter().enumerate() {
-        // Preserve the raw share string (trimmed) as-produced by the library.
+    for (idx, mut raw_value) in share_strings.into_iter().enumerate() {
+        let trimmed = raw_value.trim().to_string();
+        raw_value.zeroize();
         shares.push(SecretShare {
             index: (idx as u8) + 1,
-            value: Zeroizing::new(raw_value.trim().to_string()),
+            value: Zeroizing::new(trimmed),
         });
     }
 
@@ -85,7 +86,7 @@ pub fn split_secret(
 }
 
 //#region combine_shares
-pub fn combine_shares(shares: &[SecretShare]) -> std::result::Result<Vec<u8>, KmsError> {
+pub fn combine_shares(shares: &[SecretShare]) -> std::result::Result<Zeroizing<Vec<u8>>, KmsError> {
     if shares.is_empty() {
         return Err(KmsCoreError::InvalidInput(
             "At least one share is required to reconstruct the key".to_string(),
@@ -106,13 +107,13 @@ pub fn combine_shares(shares: &[SecretShare]) -> std::result::Result<Vec<u8>, Km
             .map(|share| share.value.to_string())
             .collect::<Vec<String>>(),
     );
-    let recovered_bytes = unlock(share_strings.as_ref()).map_err(|e| {
+    let recovered_bytes = Zeroizing::new(unlock(share_strings.as_ref()).map_err(|e| {
         KmsCoreError::Sss(format!(
             "Failed to reconstruct secret from {} shares: {}",
             share_strings.len(),
             e
         ))
-    })?;
+    })?);
 
     if recovered_bytes.len() != KEY_SIZE {
         return Err(KmsCoreError::InvalidInput(
@@ -129,8 +130,8 @@ pub fn split_shares(
     shares: u8,
     threshold: u8,
 ) -> std::result::Result<Vec<(u8, String)>, KmsError> {
-    let secret_bytes = secret.as_bytes().to_vec();
-    let shared = split_secret(&secret_bytes, threshold, shares)?;
+    let secret_bytes = Zeroizing::new(secret.as_bytes().to_vec());
+    let shared = split_secret(secret_bytes.as_ref(), threshold, shares)?;
     Ok(shared
         .into_iter()
         .map(|share| {

@@ -631,7 +631,7 @@ mod tests {
             &self,
             encrypted: &crate::domain::crypto::EncryptedEnvelope,
             _context: kms_core::crypto::envelope::CiphertextContext,
-        ) -> AppResult<Vec<u8>> {
+        ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
             if self.unavailable {
                 return Err(AppError::crypto_error("simulated VHSM outage"));
             }
@@ -642,10 +642,12 @@ mod tests {
             if encrypted.ciphertext.first() != Some(&mask) {
                 return Err(AppError::crypto_error("ciphertext version mismatch"));
             }
-            Ok(encrypted.ciphertext[1..]
-                .iter()
-                .map(|byte| byte ^ mask)
-                .collect())
+            Ok(zeroize::Zeroizing::new(
+                encrypted.ciphertext[1..]
+                    .iter()
+                    .map(|byte| byte ^ mask)
+                    .collect(),
+            ))
         }
 
         async fn encrypt(
@@ -945,7 +947,8 @@ mod tests {
                         stored_key.version,
                     ),
                 )
-                .await?,
+                .await?
+                .as_slice(),
             b"newer-writer"
         );
         Ok(())

@@ -141,16 +141,14 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
             HsmResponse::RandomBytesGenerated { random_bytes }
         }
         HsmRequest::GenerateCredential { password_length } => {
-            let (root_key, key_version) = {
-                let guard = state.read().await;
-                let Some(key) = guard.master_key.as_ref() else {
-                    return HsmResponse::Error {
-                        code: 403,
-                        message: "vHSM is locked. Master key must be initialized first.".into(),
-                    };
+            let guard = state.read().await;
+            let Some(root_key) = guard.master_key.as_ref() else {
+                return HsmResponse::Error {
+                    code: 403,
+                    message: "vHSM is locked. Master key must be initialized first.".into(),
                 };
-                (key.clone(), guard.active_key_version)
             };
+            let key_version = guard.active_key_version;
             if password_length == 0 || password_length > 1024 {
                 return HsmResponse::Error {
                     code: 400,
@@ -189,6 +187,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
             context,
             plaintext,
         } => {
+            let plaintext = Zeroizing::new(plaintext);
             if key_id != "master_key" {
                 return HsmResponse::Error {
                     code: 404,
@@ -215,7 +214,7 @@ pub(super) async fn dispatch(request: HsmRequest, state: Arc<RwLock<VhsmState>>)
             }
             let version = guard.active_key_version;
             let metadata = EnvelopeMetadata::new(key_id, version, context);
-            match crypto::encrypt_key(root_key.as_ref(), &metadata, &plaintext) {
+            match crypto::encrypt_key(root_key.as_ref(), &metadata, plaintext.as_ref()) {
                 Ok(ciphertext) => HsmResponse::Encrypted {
                     ciphertext,
                     key_version: version,

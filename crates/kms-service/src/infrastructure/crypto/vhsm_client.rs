@@ -25,82 +25,18 @@ impl VhsmClient {
     }
 
     #[cfg(unix)]
-    async fn send_request(&self, request: &HsmRequest) -> AppResult<HsmResponse> {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::UnixStream;
-        use tokio::time::timeout;
-
-        let payload =
-            serde_json::to_vec(request).map_err(|e| AppError::SerializationError(e.to_string()))?;
-
-        let len_header = (payload.len() as u32).to_be_bytes();
-
-        let mut stream = timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            UnixStream::connect(&self.socket_path),
+    async fn send_request(&self, request: HsmRequest) -> AppResult<HsmResponse> {
+        kms_core::hsm::client::send_hsm_request_owned(
+            &self.socket_path,
+            request,
+            Some(std::time::Duration::from_secs(self.timeout_secs)),
         )
         .await
-        .map_err(|_| {
-            AppError::RuntimeError(format!(
-                "Timeout connecting to vHSM at {}",
-                self.socket_path
-            ))
-        })?
-        .map_err(|e| {
-            AppError::RuntimeError(format!(
-                "Nie udało się połączyć z vhsm-daemon pod ścieżką {}: {e}",
-                self.socket_path
-            ))
-        })?;
-
-        timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            stream.write_all(&len_header),
-        )
-        .await
-        .map_err(|_| AppError::RuntimeError("Timeout writing header to vHSM".to_string()))?
-        .map_err(|e| AppError::RuntimeError(format!("Błąd zapisu nagłówka do vHSM: {e}")))?;
-
-        timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            stream.write_all(&payload),
-        )
-        .await
-        .map_err(|_| AppError::RuntimeError("Timeout writing payload to vHSM".to_string()))?
-        .map_err(|e| AppError::RuntimeError(format!("Błąd zapisu ładunku do vHSM: {e}")))?;
-
-        let mut header_buf = [0u8; 4];
-        timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            stream.read_exact(&mut header_buf),
-        )
-        .await
-        .map_err(|_| AppError::RuntimeError("Timeout reading header from vHSM".to_string()))?
-        .map_err(|e| {
-            AppError::RuntimeError(format!("Błąd odczytu nagłówka odpowiedzi z vHSM: {e}"))
-        })?;
-
-        let response_len = u32::from_be_bytes(header_buf) as usize;
-        let mut response_buf = vec![0u8; response_len];
-
-        timeout(
-            std::time::Duration::from_secs(self.timeout_secs),
-            stream.read_exact(&mut response_buf),
-        )
-        .await
-        .map_err(|_| AppError::RuntimeError("Timeout reading body from vHSM".to_string()))?
-        .map_err(|e| {
-            AppError::RuntimeError(format!("Błąd odczytu treści odpowiedzi z vHSM: {e}"))
-        })?;
-
-        let response: HsmResponse = serde_json::from_slice(&response_buf)
-            .map_err(|e| AppError::SerializationError(e.to_string()))?;
-
-        Ok(response)
+        .map_err(Into::into)
     }
 
     #[cfg(not(unix))]
-    async fn send_request(&self, _request: &HsmRequest) -> AppResult<HsmResponse> {
+    async fn send_request(&self, _request: HsmRequest) -> AppResult<HsmResponse> {
         Err(AppError::RuntimeError(
             "vHSM Unix Domain Sockets są wspierane wyłącznie na systemach Unix/Linux.".to_string(),
         ))
@@ -147,8 +83,7 @@ impl VhsmClient {
     }
 
     pub async fn status(&self) -> AppResult<u32> {
-        let req = HsmRequest::Status;
-        match self.send_request(&req).await? {
+        match self.send_request(HsmRequest::Status).await? {
             HsmResponse::StatusInfo {
                 initialized: true,
                 active_key_version,
@@ -157,19 +92,20 @@ impl VhsmClient {
             HsmResponse::StatusInfo { .. } => Err(AppError::crypto_error(
                 "vHSM keyring is sealed or has not been authorized for operations",
             )),
-            HsmResponse::Error { message, .. } => Err(AppError::crypto_error(format!(
-                "vHSM status error: {message}"
-            ))),
-            _ => Err(AppError::crypto_error(
-                "Nieoczekiwana odpowiedź vHSM dla status",
-            )),
+            HsmResponse::Error { .. } => {
+                Err(AppError::crypto_error("vHSM status operation failed"))
+            }
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error("Unexpected vHSM status response"))
+            }
         }
     }
 
     /// Reads the active version after vHSM has restored a keyring but before
     /// `AuthorizeKeyringOperations` enables cryptographic requests.
     pub async fn restored_keyring_version(&self) -> AppResult<u32> {
-        match self.send_request(&HsmRequest::Status).await? {
+        match self.send_request(HsmRequest::Status).await? {
             HsmResponse::StatusInfo {
                 keyring_loaded: true,
                 active_key_version,
@@ -178,19 +114,23 @@ impl VhsmClient {
             HsmResponse::StatusInfo { .. } => Err(AppError::crypto_error(
                 "vHSM has no restored active keyring",
             )),
-            HsmResponse::Error { message, .. } => Err(AppError::crypto_error(format!(
-                "vHSM status error: {message}"
-            ))),
-            _ => Err(AppError::crypto_error(
-                "Unexpected vHSM response for restored keyring status",
-            )),
+            HsmResponse::Error { .. } => {
+                Err(AppError::crypto_error("vHSM status operation failed"))
+            }
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error("Unexpected vHSM status response"))
+            }
         }
     }
 
     pub async fn is_ready(&self) -> bool {
-        let req = HsmRequest::Status;
-        match self.send_request(&req).await {
+        match self.send_request(HsmRequest::Status).await {
             Ok(HsmResponse::StatusInfo { initialized, .. }) => initialized,
+            Ok(mut unexpected) => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                false
+            }
             _ => false,
         }
     }
@@ -217,7 +157,7 @@ impl VhsmClient {
             plaintext: plaintext.to_vec(),
         };
 
-        match self.send_request(&req).await? {
+        match self.send_request(req).await? {
             HsmResponse::Encrypted {
                 ciphertext,
                 key_version,
@@ -225,10 +165,13 @@ impl VhsmClient {
             HsmResponse::Encrypted { .. } => Err(AppError::crypto_error(
                 "vHSM returned an invalid master key version",
             )),
-            HsmResponse::Error { message, .. } => {
-                Err(AppError::crypto_error(format!("vHSM błąd: {message}")))
+            HsmResponse::Error { .. } => Err(AppError::crypto_error("vHSM encryption failed")),
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error(
+                    "Unexpected vHSM encryption response",
+                ))
             }
-            _ => Err(AppError::crypto_error("Nieoczekiwana odpowiedź vHSM")),
         }
     }
 
@@ -236,7 +179,7 @@ impl VhsmClient {
         &self,
         ciphertext: &[u8],
         context: CiphertextContext,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<Zeroizing<Vec<u8>>> {
         self.decrypt_with_version(ciphertext, None, context)
             .await
             .map(|(plaintext, _)| plaintext)
@@ -247,7 +190,7 @@ impl VhsmClient {
         ciphertext: &[u8],
         expected_version: Option<i32>,
         context: CiphertextContext,
-    ) -> AppResult<(Vec<u8>, i32)> {
+    ) -> AppResult<(Zeroizing<Vec<u8>>, i32)> {
         let expected_version = expected_version
             .map(|version| {
                 u32::try_from(version)
@@ -263,42 +206,59 @@ impl VhsmClient {
             ciphertext: ciphertext.to_vec(),
         };
 
-        match self.send_request(&req).await? {
+        match self.send_request(req).await? {
             HsmResponse::Decrypted {
                 plaintext,
                 key_version,
-            } if key_version > 0
-                && expected_version.is_none_or(|expected| expected == key_version) =>
-            {
-                Ok((plaintext, key_version as i32))
+            } => {
+                let plaintext = Zeroizing::new(plaintext);
+                if key_version > 0
+                    && expected_version.is_none_or(|expected| expected == key_version)
+                {
+                    Ok((plaintext, key_version as i32))
+                } else {
+                    Err(AppError::crypto_error(
+                        "vHSM returned a mismatched master key version",
+                    ))
+                }
             }
-            HsmResponse::Decrypted { .. } => Err(AppError::crypto_error(
-                "vHSM returned a mismatched master key version",
-            )),
-            HsmResponse::Error { message, .. } => {
-                Err(AppError::crypto_error(format!("vHSM błąd: {message}")))
+            HsmResponse::Error { .. } => Err(AppError::crypto_error("vHSM decryption failed")),
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error(
+                    "Unexpected vHSM decryption response",
+                ))
             }
-            _ => Err(AppError::crypto_error("Nieoczekiwana odpowiedź vHSM")),
         }
     }
 
     pub async fn generate_credential(
         &self,
         password_length: usize,
-    ) -> AppResult<(String, String, Vec<u8>, u32)> {
+    ) -> AppResult<(String, Zeroizing<String>, Vec<u8>, u32)> {
         let req = HsmRequest::GenerateCredential { password_length };
 
-        match self.send_request(&req).await? {
+        match self.send_request(req).await? {
             HsmResponse::CredentialGenerated {
                 credential_id,
                 password,
                 wrapped_password,
                 key_version,
-            } => Ok((credential_id, password, wrapped_password, key_version)),
-            HsmResponse::Error { message, .. } => {
-                Err(AppError::crypto_error(format!("vHSM błąd: {message}")))
+            } => Ok((
+                credential_id,
+                Zeroizing::new(password),
+                wrapped_password,
+                key_version,
+            )),
+            HsmResponse::Error { .. } => {
+                Err(AppError::crypto_error("vHSM credential generation failed"))
             }
-            _ => Err(AppError::crypto_error("Nieoczekiwana odpowiedź vHSM")),
+            mut unexpected => {
+                kms_core::hsm::protocol::zeroize_sensitive_response(&mut unexpected);
+                Err(AppError::crypto_error(
+                    "Unexpected vHSM credential response",
+                ))
+            }
         }
     }
 }

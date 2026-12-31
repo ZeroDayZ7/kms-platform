@@ -2,18 +2,19 @@ use anyhow::{Context, Result, bail};
 use zeroize::{Zeroize, Zeroizing};
 
 use kms_core::crypto::envelope::{CiphertextContext, EncryptionPurpose};
-use kms_core::hsm::client::send_hsm_request;
-use kms_core::hsm::protocol::{HsmRequest, HsmResponse};
+use kms_core::hsm::client::{send_hsm_request, send_hsm_request_owned};
+use kms_core::hsm::protocol::{HsmRequest, HsmResponse, zeroize_sensitive_response};
 
 pub async fn handle_encrypt(socket_path: String, plaintext: String) -> Result<()> {
+    let mut plaintext = Zeroizing::new(plaintext.into_bytes());
     let request = HsmRequest::Encrypt {
         key_id: "master_key".to_string(),
         key_version: None,
         context: CiphertextContext::new(EncryptionPurpose::ApplicationData, "cli-interactive"),
-        plaintext: plaintext.into_bytes(),
+        plaintext: std::mem::take(&mut *plaintext),
     };
 
-    match send_hsm_request(&socket_path, &request, None).await {
+    match send_hsm_request_owned(&socket_path, request, None).await {
         Ok(HsmResponse::Encrypted {
             ciphertext,
             key_version: _,
@@ -24,7 +25,10 @@ pub async fn handle_encrypt(socket_path: String, plaintext: String) -> Result<()
         Ok(HsmResponse::Error { code, message }) => {
             bail!("Błąd szyfrowania [{code}]: {message}")
         }
-        Ok(_) => bail!("Otrzymano nieoczekiwaną odpowiedź z HSM"),
+        Ok(mut response) => {
+            zeroize_sensitive_response(&mut response);
+            bail!("Otrzymano nieoczekiwaną odpowiedź z HSM")
+        }
         Err(err) => bail!("Błąd komunikacji z HSM: {err}"),
     }
 }
@@ -57,7 +61,10 @@ pub async fn handle_decrypt(socket_path: String, ciphertext_hex: String) -> Resu
         Ok(HsmResponse::Error { code, message }) => {
             bail!("Błąd dekodowania [{code}]: {message}")
         }
-        Ok(_) => bail!("Otrzymano nieoczekiwaną odpowiedź z HSM"),
+        Ok(mut response) => {
+            zeroize_sensitive_response(&mut response);
+            bail!("Otrzymano nieoczekiwaną odpowiedź z HSM")
+        }
         Err(err) => bail!("Błąd komunikacji z HSM: {err}"),
     }
 }

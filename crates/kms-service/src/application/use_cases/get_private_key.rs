@@ -30,7 +30,7 @@ pub struct GetPrivateKeyOutput {
     pub service_id: ServiceId,
     pub algorithm: KeyAlgorithm,
     pub version: u32,
-    pub private_key_bytes: Vec<u8>,
+    pub private_key_bytes: zeroize::Zeroizing<Vec<u8>>,
 }
 
 pub struct GetPrivateKeyUseCase<R, A> {
@@ -142,7 +142,7 @@ where
                 service_id: input.target_service.clone(),
                 algorithm: input.algorithm,
                 version: active_key.version,
-                private_key_bytes: cached_bytes,
+                private_key_bytes: zeroize::Zeroizing::new(cached_bytes),
             });
         }
 
@@ -170,7 +170,7 @@ where
                 input.algorithm,
                 active_key.version,
                 active_key.encrypted_private_key.master_key_version,
-                decrypted_private_key.clone(),
+                decrypted_private_key.to_vec(),
             );
         }
 

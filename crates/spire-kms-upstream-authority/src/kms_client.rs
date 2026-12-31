@@ -9,7 +9,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
 
 #[allow(dead_code)]
-const MAX_KMS_RESPONSE_SIZE: usize = 10 * 1024 * 1024; // 10 MB
+const MAX_KMS_FRAME_SIZE: usize = 1024 * 1024;
 // Keep a conservative but reasonable default timeout for KMS RPCs
 #[allow(dead_code)]
 const KMS_TIMEOUT: Duration = Duration::from_secs(15);
@@ -26,6 +26,16 @@ pub struct KmsSignRequest {
 pub struct KmsSignResponse {
     pub certificate_pem: String,
     pub root_certificate_pem: Option<String>,
+}
+
+#[cfg(unix)]
+fn checked_kms_frame_length(length: usize) -> anyhow::Result<u32> {
+    if length > MAX_KMS_FRAME_SIZE {
+        anyhow::bail!("KMS frame exceeds the local IPC limit");
+    }
+    length
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("KMS frame length is invalid"))
 }
 
 #[cfg(unix)]
@@ -57,7 +67,7 @@ pub async fn sign_csr_via_kms(
         let fut = async {
             // encapsulate the request/response exchange so we can reuse for both stream types
             let payload = serde_json::to_vec(&req)?;
-            let len = payload.len() as u32;
+            let len = checked_kms_frame_length(payload.len())?;
 
             if is_tcp {
                 let mut stream = TcpStream::connect(&path).await?;
@@ -69,11 +79,11 @@ pub async fn sign_csr_via_kms(
                 stream.read_exact(&mut len_buf).await?;
                 let response_len = u32::from_be_bytes(len_buf) as usize;
 
-                if response_len > MAX_KMS_RESPONSE_SIZE {
+                if response_len > MAX_KMS_FRAME_SIZE {
                     anyhow::bail!(
                         "KMS response length {} exceeds limit {}",
                         response_len,
-                        MAX_KMS_RESPONSE_SIZE
+                        MAX_KMS_FRAME_SIZE
                     );
                 }
 
@@ -87,31 +97,6 @@ pub async fn sign_csr_via_kms(
                     read += n;
                 }
 
-                // First parse as generic JSON to detect HSM error responses
-                let v: serde_json::Value = serde_json::from_slice(&response_buf)?;
-                if let Some(err_obj) = v.get("Error") {
-                    let code = err_obj.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
-                    let message = err_obj
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("");
-                    anyhow::bail!("KMS error {}: {}", code, message);
-                }
-
-                if let Some(signed) = v.get("SignedIntermediate") {
-                    let cert = signed
-                        .get("certificate_pem")
-                        .and_then(|c| c.as_str())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing certificate_pem in SignedIntermediate")
-                        })?;
-                    return Ok::<KmsSignResponse, anyhow::Error>(KmsSignResponse {
-                        certificate_pem: cert.to_string(),
-                        root_certificate_pem: None,
-                    });
-                }
-
-                // Fallback: try to deserialize into expected success DTO
                 let response: KmsSignResponse = serde_json::from_slice(&response_buf)?;
                 Ok::<KmsSignResponse, anyhow::Error>(response)
             } else {
@@ -124,11 +109,11 @@ pub async fn sign_csr_via_kms(
                 stream.read_exact(&mut len_buf).await?;
                 let response_len = u32::from_be_bytes(len_buf) as usize;
 
-                if response_len > MAX_KMS_RESPONSE_SIZE {
+                if response_len > MAX_KMS_FRAME_SIZE {
                     anyhow::bail!(
                         "KMS response length {} exceeds limit {}",
                         response_len,
-                        MAX_KMS_RESPONSE_SIZE
+                        MAX_KMS_FRAME_SIZE
                     );
                 }
 
@@ -142,31 +127,6 @@ pub async fn sign_csr_via_kms(
                     read += n;
                 }
 
-                // First parse as generic JSON to detect HSM error responses
-                let v: serde_json::Value = serde_json::from_slice(&response_buf)?;
-                if let Some(err_obj) = v.get("Error") {
-                    let code = err_obj.get("code").and_then(|c| c.as_u64()).unwrap_or(0);
-                    let message = err_obj
-                        .get("message")
-                        .and_then(|m| m.as_str())
-                        .unwrap_or("");
-                    anyhow::bail!("KMS error {}: {}", code, message);
-                }
-
-                if let Some(signed) = v.get("SignedIntermediate") {
-                    let cert = signed
-                        .get("certificate_pem")
-                        .and_then(|c| c.as_str())
-                        .ok_or_else(|| {
-                            anyhow::anyhow!("missing certificate_pem in SignedIntermediate")
-                        })?;
-                    return Ok::<KmsSignResponse, anyhow::Error>(KmsSignResponse {
-                        certificate_pem: cert.to_string(),
-                        root_certificate_pem: None,
-                    });
-                }
-
-                // Fallback: try to deserialize into expected success DTO
                 let response: KmsSignResponse = serde_json::from_slice(&response_buf)?;
                 Ok::<KmsSignResponse, anyhow::Error>(response)
             }
@@ -208,7 +168,7 @@ pub async fn sign_csr_via_kms(
 
 #[cfg(test)]
 mod tests {
-    use super::KmsSignRequest;
+    use super::{KmsSignRequest, MAX_KMS_FRAME_SIZE, checked_kms_frame_length};
 
     #[test]
     fn sign_request_serializes() {
@@ -222,5 +182,15 @@ mod tests {
         let json = serde_json::to_string(&req).expect("serializes");
         assert!(json.contains("spire"));
         assert!(json.contains("root"));
+    }
+
+    #[test]
+    fn kms_frame_length_enforces_empty_exact_and_oversize_boundaries() {
+        assert_eq!(checked_kms_frame_length(0).unwrap(), 0);
+        assert_eq!(
+            checked_kms_frame_length(MAX_KMS_FRAME_SIZE).unwrap(),
+            MAX_KMS_FRAME_SIZE as u32
+        );
+        assert!(checked_kms_frame_length(MAX_KMS_FRAME_SIZE + 1).is_err());
     }
 }

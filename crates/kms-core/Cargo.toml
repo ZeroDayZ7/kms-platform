@@ -21,3 +21,4 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 zeroize = { workspace = true }
 ssss = { workspace = true }
+libc = { workspace = true }

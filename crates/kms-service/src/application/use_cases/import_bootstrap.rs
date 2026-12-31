@@ -22,7 +22,7 @@ pub struct ImportBootstrapSummary {
     pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct ImportBootstrapInput {
     pub version: u32,
     #[serde(default)]
@@ -31,12 +31,12 @@ pub struct ImportBootstrapInput {
     pub credentials: Vec<BootstrapCredentialRecord>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 pub struct TargetResourceRecord {
     pub id: Option<Uuid>,
     pub target_name: String,
     pub target_type: String,
-    pub connection_url: String,
+    pub connection_url: Zeroizing<String>,
     pub default_role: Option<String>,
 }
 

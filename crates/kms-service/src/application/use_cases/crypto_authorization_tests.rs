@@ -99,9 +99,9 @@ impl KmsCryptoService for CountingCrypto {
         &self,
         encrypted: &EncryptedEnvelope,
         _context: CiphertextContext,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
         self.decrypt_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(encrypted.ciphertext.clone())
+        Ok(zeroize::Zeroizing::new(encrypted.ciphertext.clone()))
     }
 
     async fn current_master_key_version(&self) -> AppResult<i32> {
@@ -239,7 +239,7 @@ async fn decrypt_allowed_for_caller_and_target_runs_crypto_and_audits_actor() {
         .await
         .unwrap();
 
-    assert_eq!(plaintext, b"encrypted-test-data");
+    assert_eq!(plaintext.as_slice(), b"encrypted-test-data");
     assert_eq!(crypto.decrypt_calls.load(Ordering::SeqCst), 1);
     let entries = recorded_entries(&audit_repo);
     assert_eq!(entries[0].caller_service, service("client-a"));

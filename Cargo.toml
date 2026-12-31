@@ -75,6 +75,7 @@ protoc-bin-vendored = "3.3"
 # Internal crates used across the monorepo
 kms-core = { path = "crates/kms-core" }
 kms-db = { path = "crates/kms-db" }
+libc = "0.2"
 
 [profile.dev]
 opt-level = 0

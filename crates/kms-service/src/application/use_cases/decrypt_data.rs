@@ -55,7 +55,7 @@ where
         &self,
         ctx: &RequestContext,
         input: DecryptDataInput,
-    ) -> AppResult<Vec<u8>> {
+    ) -> AppResult<zeroize::Zeroizing<Vec<u8>>> {
         if ctx.actor_id != input.caller_service
             || !authorize_crypto_operation(
                 &self.acl_policy,

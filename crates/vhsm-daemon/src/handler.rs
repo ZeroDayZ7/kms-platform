@@ -24,7 +24,7 @@ use kms_core::hsm::protocol::{HsmRequest, HsmResponse, MasterKeyShares};
 use kms_core::keyring_manifest::KeyringManifest;
 
 #[cfg(any(unix, test))]
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 #[cfg(any(unix, test))]
 use crate::crypto;
@@ -43,6 +43,9 @@ use x509_parser::prelude::FromDer;
 
 // --- Minimal helpers for PEM/DER and cert building without external x509 crates ---
 #[cfg(any(unix, test))]
+type GeneratedRootCaMaterial = (Zeroizing<Vec<u8>>, Vec<u8>, String);
+
+#[cfg(any(unix, test))]
 fn parse_pem_to_der(pem: &str) -> Result<Vec<u8>, String> {
     let mut blocks = pem::parse_many(pem).map_err(|error| format!("PEM parse error: {error}"))?;
     if blocks.len() != 1 {
@@ -56,13 +59,14 @@ fn build_root_ca_certificate_pem(
     ca_tag: &str,
     _common_name: &str,
     not_after_unix: i64,
-) -> Result<(Vec<u8>, Vec<u8>, String), String> {
+) -> Result<GeneratedRootCaMaterial, String> {
     use p256::elliptic_curve::sec1::ToEncodedPoint;
     use p256::pkcs8::DecodePrivateKey;
     use rcgen::{
         BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType, IsCa,
         KeyUsagePurpose,
     };
+    use zeroize::Zeroizing;
 
     let expected_cn = format!("kms-root-ca-{ca_tag}");
     let mut params = CertificateParams::new(vec![expected_cn.clone()]);
@@ -89,10 +93,10 @@ fn build_root_ca_certificate_pem(
         .serialize_pem()
         .map_err(|err| format!("Failed to serialize Root CA certificate: {err}"))?;
 
-    let private_key_der = cert.serialize_private_key_der();
+    let private_key_der = Zeroizing::new(cert.serialize_private_key_der());
     let secret_key = p256::SecretKey::from_pkcs8_der(&private_key_der)
         .map_err(|err| format!("Failed to parse generated CA private key: {err}"))?;
-    let private_key_bytes = secret_key.to_be_bytes().to_vec();
+    let private_key_bytes = Zeroizing::new(secret_key.to_be_bytes().as_slice().to_vec());
     let public_key_sec1 = secret_key
         .public_key()
         .to_encoded_point(false)
@@ -519,7 +523,7 @@ fn validate_manifest_transition(
 }
 
 #[cfg(any(unix, test))]
-pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) -> HsmResponse {
+pub async fn handle_request(mut request: HsmRequest, state: Arc<RwLock<VhsmState>>) -> HsmResponse {
     let is_pre_authorization_request = matches!(
         &request,
         HsmRequest::Ping
@@ -538,6 +542,7 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
             | HsmRequest::GenerateMasterKeyVersion { .. }
     );
     if !is_pre_authorization_request && !state.read().await.initialized {
+        kms_core::hsm::protocol::zeroize_sensitive_request(&mut request);
         return HsmResponse::Error {
             code: 403,
             message: "vHSM keyring is not authorized for cryptographic operations".into(),
@@ -607,13 +612,6 @@ pub async fn handle_request(request: HsmRequest, state: Arc<RwLock<VhsmState>>) 
         | HsmRequest::SignIntermediateCa { .. }
         | HsmRequest::GenerateRootCaKey { .. }
         | HsmRequest::SignWithCaKey { .. }) => ca::dispatch(request, state).await,
-    }
-}
-
-#[cfg(any(unix, test))]
-pub(super) fn zeroize_sensitive_response(response: &mut HsmResponse) {
-    if let HsmResponse::Decrypted { plaintext, .. } = response {
-        plaintext.zeroize();
     }
 }
 
@@ -737,7 +735,7 @@ mod tests {
         };
         let serialized = serde_json::to_vec(&response).unwrap();
         let decoded: HsmResponse = serde_json::from_slice(&serialized).unwrap();
-        super::zeroize_sensitive_response(&mut response);
+        kms_core::hsm::protocol::zeroize_sensitive_response(&mut response);
 
         assert!(matches!(
             decoded,
